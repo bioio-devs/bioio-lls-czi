@@ -129,18 +129,6 @@ def deskew(
     -------
     deskewed: np.ndarray
         The uint16 deskewed stack, (out_nz, nx, out_nx) for a raw (nz, ny, nx).
-
-    Notes
-    -----
-    For ``dz`` um scan steps, ``px`` um pixels and a sheet at ``angle`` to the
-    coverslip, a raw sample (z_r, y_r, x_r) lands at::
-
-        Y_d = x_r
-        Z_d = (ny - y_r) * sin(angle)
-        X_d = W - (dz/px) * z_r - cos(angle) * y_r,  W = nz*dz/px + ny*cos(angle)
-
-    Only z_r is fractional, so the resampling is a one-dimensional linear
-    interpolation along the scan axis; y_r and x_r are hit exactly.
     """
     nz, ny, nx = raw.shape
     a, b, s, out_nz, out_nx = geometry(nz, ny, px, dz, angle)

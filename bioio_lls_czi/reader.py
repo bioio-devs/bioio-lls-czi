@@ -1,6 +1,3 @@
-#!/usr/bin/env python
-# -*- coding: utf-8 -*-
-
 import itertools
 import json
 import logging
@@ -8,7 +5,7 @@ import os
 import re
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union, cast
 
@@ -74,12 +71,6 @@ def _read_slab_channel(
     -------
     data: np.ndarray
         The (Z, Y, X) slab-channel.
-
-    Notes
-    -----
-    A raw CZI stores one compressed plane per (Z, C), so any read of a slab
-    decodes whole planes. The whole slab-channel is read in one libCZI call
-    through bioio-czi, which is several times faster than plane by plane.
     """
     raw = CziReader(path).get_image_dask_data("ZYX", C=channel).compute()
     if deskew is None:
@@ -117,11 +108,6 @@ def _stitch_block(
     -------
     data: np.ndarray
         The stitched (Z, Y, X) timepoint-channel.
-
-    Notes
-    -----
-    Reading a slab is mostly waiting on storage, so all are read at once. The
-    deskews stay on this thread, one slab at a time.
     """
     with ThreadPoolExecutor(len(paths)) as pool:
         raws: List[Any] = [
@@ -222,18 +208,6 @@ class Reader(BaseReader):
         Any specific keyword arguments to pass to the fsspec-created filesystem.
         Default: {}
 
-    Notes
-    -----
-    Construction reads no pixels: the T x M index comes from the file names and
-    the geometry from the headers of the first timepoint's slabs. Every timepoint
-    is assumed to share that geometry. Stitched, the image is ``T C Z Y X`` with one
-    dask chunk per timepoint-channel, computed from that timepoint's slab files.
-
-    Metadata: ``metadata`` is the native XML of one representative file (first
-    timepoint, first slab); ``files`` lists every file with its acquisition time and
-    stage position (headers read on first access); ``file_metadata(T=, M=)`` is one
-    file's full XML; ``ome_metadata`` describes the image the selected mode returns
-    with one Plane per (timepoint, slab).
     """
 
     _xarray_dask_data: Optional["xr.DataArray"] = None
@@ -375,10 +349,6 @@ class Reader(BaseReader):
             ``timepoint`` and ``slab_um`` from the file name, ``path``, and from the
             file's header ``acquisition_time`` (UTC) and the stage and focus-drive
             positions ``stage_x``, ``stage_y``, ``stage_z`` in um.
-
-        Notes
-        -----
-        The headers are read on the first access and cached.
         """
         headers = self._read_headers()
         files = self._files.copy()
@@ -421,27 +391,38 @@ class Reader(BaseReader):
         return self._file_xml[path]
 
     @property
-    def _timing(self) -> metadata_module.Timing:
-        """Acquisition start and timepoint intervals, from the first slabs."""
+    def _times(self) -> Dict[int, datetime]:
+        """Start time of each timepoint's first slab, where the file has a clock."""
         headers = self._read_headers()
         first = self._files[self._files["M"] == 0]
-        return metadata_module.build_timing(
-            {
-                int(tp): headers[p].time
-                for tp, p in zip(first["timepoint"], first["path"])
-            }
-        )
+        times = {
+            int(tp): headers[p].time for tp, p in zip(first["timepoint"], first["path"])
+        }
+        return {tp: t for tp, t in times.items() if t is not None}
+
+    @property
+    def _intervals(self) -> List[float]:
+        """
+        Seconds between consecutive timepoints that have a clock, divided by their
+        index gap so a skipped timepoint does not report a double-length interval.
+        """
+        times = self._times
+        order = sorted(times)
+        return [
+            (times[b] - times[a]).total_seconds() / (b - a)
+            for a, b in zip(order, order[1:])
+        ]
 
     @property
     def time_interval(self) -> Optional[timedelta]:
         """Mean measured interval between consecutive timepoints."""
-        stats = self._timing.stats()
-        return timedelta(seconds=stats["mean"]) if stats else None
+        intervals = self._intervals
+        return timedelta(seconds=float(np.mean(intervals))) if intervals else None
 
     @property
     def total_time_duration(self) -> Optional[timedelta]:
         """From the first timepoint's first slab to the last timepoint's first slab."""
-        times = self._timing.times
+        times = self._times
         if len(times) < 2:
             return None
         return times[max(times)] - times[min(times)]
@@ -486,9 +467,9 @@ class Reader(BaseReader):
         """
         if self._ome is None:
             headers = self._read_headers()
-            timing = self._timing
+            origin = min(self._times.values(), default=None)
             source = metadata_module.parse_source(cast(ET.Element, self._metadata))
-            exposure = [c.exposure_ms for c in source.channels]
+            zen = source[3]
             names = self._channel_names or [f"C{c}" for c in range(self.dims.C)]
             n_slabs = int(self._files["M"].max()) + 1
 
@@ -497,13 +478,12 @@ class Reader(BaseReader):
                 for t in range(self.dims.T):
                     for k, z in zip(slabs, the_z):
                         h = headers[self._slab_path(t, k)]
+                        since = None
+                        if h.time and origin:
+                            since = (h.time - origin).total_seconds()
                         out.append(
                             metadata_module.plane(
-                                z,
-                                t,
-                                timing.since(h.time),
-                                h,
-                                exposure[0] if exposure else None,
+                                z, t, since, h, (zen["exposure_ms"] or [None])[0]
                             )
                         )
                 return out
@@ -512,7 +492,7 @@ class Reader(BaseReader):
                 plan = self.plan
                 shape = (self.dims.T, self.dims.C, plan.nz, plan.ny, plan.x1 - plan.x0)
                 images = [
-                    metadata_module.ImageSpec(
+                    (
                         "Image:0",
                         os.path.basename(self._path.rstrip("/\\")) or "stitched",
                         shape,
@@ -528,7 +508,7 @@ class Reader(BaseReader):
             else:
                 ums = self._files.loc[self._files["T"] == 0, "slab_um"].tolist()
                 images = [
-                    metadata_module.ImageSpec(
+                    (
                         f"Image:{k}",
                         f"slab {k} ({ums[k]:g} um)",
                         (self.dims.T, self.dims.C) + self._slab_shape,
@@ -537,20 +517,19 @@ class Reader(BaseReader):
                     for k in range(n_slabs)
                 ]
             annotation = self._processing()
-            stats = timing.stats()
-            for k, v in stats.items():
-                annotation[
-                    f"MeasuredInterval{k.capitalize()}"
-                    + ("" if k == "n" else "Seconds")
-                ] = (str(v) if k == "n" else f"{v:.4f}")
-            if timing.origin is not None:
-                annotation["TimeOrigin"] = timing.origin.isoformat()
+            intervals = self._intervals
+            mean_interval = float(np.mean(intervals)) if intervals else None
+            if intervals:
+                annotation["MeasuredIntervalMeanSeconds"] = f"{mean_interval:.4f}"
+                annotation["MeasuredIntervalN"] = str(len(intervals))
+            if origin is not None:
+                annotation["TimeOrigin"] = origin.isoformat()
                 annotation["DeltaTReference"] = "seconds since TimeOrigin"
-            if source.zen_version:
-                annotation["ZenVersion"] = source.zen_version
-            for c, z in enumerate(source.channels):
-                if z.acquisition_mode:
-                    annotation[f"Channel{c}.ZenAcquisitionMode"] = z.acquisition_mode
+            if zen["zen_version"]:
+                annotation["ZenVersion"] = zen["zen_version"]
+            for c, mode in enumerate(zen["acquisition_modes"]):
+                if mode:
+                    annotation[f"Channel{c}.ZenAcquisitionMode"] = mode
             for row in self._files.itertuples():
                 annotation[f"Source.TP{row.timepoint}.Slab{row.M}"] = os.path.basename(
                     row.path
@@ -562,8 +541,8 @@ class Reader(BaseReader):
                 [str(n) for n in names],
                 self._dtype,
                 (px.Z, px.Y, px.X),
-                stats["mean"] if stats else None,
-                timing.origin,
+                mean_interval,
+                origin,
                 annotation,
             )
         return self._ome
@@ -585,8 +564,7 @@ class Reader(BaseReader):
             metadata.image_size_z = plan.nz
             metadata.image_size_y = plan.ny
             metadata.image_size_x = plan.x1 - plan.x0
-        timing = self._timing
-        metadata.imaging_datetime = timing.origin
+        metadata.imaging_datetime = min(self._times.values(), default=None)
         metadata.timelapse_interval = self.time_interval
         metadata.total_time_duration = self.total_time_duration
         first = self._read_headers()[self._slab_path(0, 0)]
@@ -722,6 +700,9 @@ class Reader(BaseReader):
                 offsets,
                 width=self.dims.X,
                 height=self.dims.Y,
+                camera_offset=metadata_module.parse_camera_offset(
+                    cast(ET.Element, self._metadata)
+                ),
             )
         return self._plan
 

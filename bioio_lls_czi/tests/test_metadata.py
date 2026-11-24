@@ -87,20 +87,36 @@ def test_parse_header_reads_time_stage_and_focus() -> None:
     assert (h.stage_x, h.stage_y, h.focus) == (16292.391, 7167.696, -705.998)
 
 
+def test_parse_camera_offset_reads_the_header_or_falls_back() -> None:
+    zen = ET.fromstring(
+        '<ImageDocument><ConversionFactorOffset Status="Valid">'
+        "110</ConversionFactorOffset></ImageDocument>"
+    )
+    assert M.parse_camera_offset(zen) == 110.0
+    assert (
+        M.parse_camera_offset(ET.fromstring("<ImageDocument/>"))
+        == M.DEFAULT_CAMERA_OFFSET
+    )
+
+
 def test_parse_source_reads_channels_and_detection_objective() -> None:
-    src = M.parse_source(ET.fromstring(HEADER_XML))
-    assert src.microscope == "Lattice Lightsheet"
-    assert src.zen_version == "3.12.0.00000"
-    assert src.bits == 16
-    assert src.objective is not None and src.objective.model == "Detection 44.83x"
-    assert src.objective.na == 1.0
-    (ch,) = src.channels
+    instrument, objective_settings, channels, zen = M.parse_source(
+        ET.fromstring(HEADER_XML)
+    )
+    assert instrument.microscope.model == "Lattice Lightsheet"
+    assert zen["zen_version"] == "3.12.0.00000"
+    assert zen["bits"] == 16
+    assert objective_settings is not None
+    assert instrument.objectives[0].model == "Detection 44.83x"
+    assert instrument.objectives[0].lens_na == 1.0
+    (ch,) = channels
     assert ch.name == "EGFP"
-    assert ch.exposure_ms == pytest.approx(12.430132352941)
-    assert ch.acquisition_mode == "LatticeLightsheet"
+    assert zen["exposure_ms"] == [pytest.approx(12.430132352941)]
+    assert zen["acquisition_modes"] == ["LatticeLightsheet"]
     # both laser lines are listed; the one at the excitation wavelength is the channel's
-    assert ch.laser_nm == 488
-    assert src.detectors["Detector:LLS1"] == "LLS1 (Hamamatsu Camera #1)"
+    assert ch.light_source_settings.wavelength == 488
+    assert [laser.wavelength for laser in instrument.lasers] == [488]
+    assert instrument.detectors[0].model == "LLS1 (Hamamatsu Camera #1)"
 
 
 def test_unknown_zen_words_map_to_other() -> None:
@@ -116,17 +132,6 @@ def test_unknown_zen_words_map_to_other() -> None:
     assert M._color("#FF00FF00") == ome.Color("#00FF00")
 
 
-def test_timing_intervals_divide_by_index_gap() -> None:
-    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    timing = M.build_timing(
-        {100: t0, 101: t0.replace(second=10), 103: t0.replace(second=30), 104: None}
-    )
-    assert timing.origin == t0
-    assert timing.intervals() == [10.0, 10.0]
-    assert timing.stats()["mean"] == 10.0
-    assert timing.since(t0.replace(second=5)) == 5.0
-
-
 def test_read_czi_xml_from_a_file(raw_folder: pathlib.Path) -> None:
     path = sorted(raw_folder.glob("*.czi"))[0]
     root = ET.fromstring(M.read_czi_xml(LocalFileSystem(), str(path)))
@@ -139,7 +144,7 @@ def test_build_ome_round_trips() -> None:
     src = M.parse_source(ET.fromstring(HEADER_XML))
     planes = [M.plane(5, 0, 24.0, M.parse_header(ET.fromstring(HEADER_XML)), 12.4)]
     doc = M.build_ome(
-        [M.ImageSpec("Image:0", "stitched", (1, 1, 10, 4, 6), planes)],
+        [("Image:0", "stitched", (1, 1, 10, 4, 6), planes)],
         src,
         ["EGFP"],
         "uint16",  # type: ignore[arg-type]

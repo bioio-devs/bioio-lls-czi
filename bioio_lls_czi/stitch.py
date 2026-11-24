@@ -11,7 +11,6 @@ from . import deskew as deskew_module
 
 ###############################################################################
 
-CAMERA_OFFSET = 100.0  # sCMOS baseline; shading is multiplicative above this
 ERODE = 3  # px trimmed off each deskew coverage edge
 SCAN_BLANK = 12  # planes tested for blanks at each end of a slab
 WEDGE_PLANES = 5  # planes the coverage wedge is fitted from
@@ -75,6 +74,8 @@ class Plan:
         Rows per plane.
     overlaps: Tuple[int, ...]
         Planes shared by consecutive slabs, one fewer than slabs.
+    camera_offset: float
+        The camera baseline in ADU; shading is multiplicative above it.
     """
 
     slabs: Tuple[SlabGeometry, ...]
@@ -86,6 +87,7 @@ class Plan:
     x1: int
     ny: int
     overlaps: Tuple[int, ...]
+    camera_offset: float
 
 
 @lru_cache(maxsize=4)
@@ -116,11 +118,6 @@ def probe(
     -------
     geometry: SlabGeometry
         The non-blank plane range and the deskew coverage wedge.
-
-    Notes
-    -----
-    The geometry is probed on a deskewed stack that is non-zero everywhere, as real
-    camera data is (baseline about 100).
     """
     raw = np.full(raw_shape, 100, np.uint16)
     nz, _, w = deskew_module.deskewed_shape(raw_shape, px, dz, angle)
@@ -193,12 +190,6 @@ def cover(slab: SlabGeometry, j: int) -> Tuple[int, int]:
     -------
     columns: Tuple[int, int]
         The valid [start, stop) columns, ``ERODE`` pixels in from each edge.
-
-    Notes
-    -----
-    The tolerance keeps rounding noise out of the fitted edges: a wedge that really
-    starts at column 0 can come back from the fit as 1e-13, and a bare ceil() would
-    then throw away a column of real data.
     """
     tol = 1e-6
     x0 = int(np.ceil(slab.cx0 + slab.cslope * j - tol)) + ERODE
@@ -211,6 +202,7 @@ def build_plan(
     offsets: Sequence[int],
     width: int,
     height: int,
+    camera_offset: float,
 ) -> Plan:
     """
     Place the slabs on one Z axis and crop to the columns covered at every z.
@@ -225,6 +217,8 @@ def build_plan(
         Deskewed X size of a slab.
     height: int
         Rows per plane.
+    camera_offset: float
+        The camera baseline in ADU.
 
     Returns
     -------
@@ -273,6 +267,7 @@ def build_plan(
         x1=int(min(rights)),
         ny=height,
         overlaps=tuple(ov),
+        camera_offset=camera_offset,
     )
 
 
@@ -350,9 +345,9 @@ def blend_plane(
                 out[:, lo:hi] = read(k, j)[:, lo:hi]
             else:
                 seg = read(k, j)[:, lo:hi].astype(np.float32)
-                seg -= CAMERA_OFFSET
+                seg -= plan.camera_offset
                 seg *= g
-                seg += CAMERA_OFFSET
+                seg += plan.camera_offset
                 out[:, lo:hi] = _to_uint16(seg, rounding)
         return out
     num = np.zeros((plan.ny, nx), np.float32)
@@ -366,7 +361,7 @@ def blend_plane(
         seg = read(k, j)[:, lo:hi].astype(np.float32)
         g = shading_gain(r, offset, j)
         if g != 1.0:
-            seg = CAMERA_OFFSET + (seg - CAMERA_OFFSET) * g
+            seg = plan.camera_offset + (seg - plan.camera_offset) * g
         num[:, lo:hi] += w * seg
         den[:, lo:hi] += w
     np.divide(num, den, out=num, where=den > 0)
@@ -400,14 +395,6 @@ def stitch(
     -------
     stitched: np.ndarray
         The stitched (Z, Y, X) uint16 stack.
-
-    Notes
-    -----
-    The slabs are placed at the planned offsets, each slab's axial brightness ramp
-    is flattened so the slabs agree where they overlap, and the overlaps are
-    feather-blended honouring each slab's deskew coverage wedge. Each slab is
-    loaded when its first output plane needs it and released after its last, so at
-    most two are held at once.
     """
     # per output plane, the (slab, slab plane, feather weight) that make it up
     contrib = []

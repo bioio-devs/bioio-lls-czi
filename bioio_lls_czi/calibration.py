@@ -1,6 +1,3 @@
-#!/usr/bin/env python
-# -*- coding: utf-8 -*-
-
 import json
 import logging
 import time
@@ -13,7 +10,7 @@ from bioio_czi import Reader as CziReader
 from scipy import ndimage as ndi
 
 from . import deskew as deskew_module
-from . import stitch
+from . import metadata, stitch
 from .reader import Reader
 
 ###############################################################################
@@ -30,13 +27,30 @@ MIN_SIGNAL = 0.03
 MIN_JUNCTIONS = 3
 # Shading: robust spread (1.4826 x MAD) of those ratios
 MAX_SPREAD = 0.03
-# Offset: plane pairs compared per candidate step, planes searched below the
-# nominal step, columns trimmed off each side of the overlap, planes read around
-# those compared
+# Offset: plane pairs compared per candidate step
 PLANE_PAIRS = 8
+# Offset: planes searched below the nominal step
 SEARCH_BELOW = 20
+# Offset: columns trimmed off each side of the overlap before correlating
 MARGIN = 32
+# Offset: extra slab planes read beyond the search window
 PAD = 6
+# Offset: fewest overlap columns left to correlate
+MIN_COLUMNS = 200
+# Offset: largest XY shift tried by phase correlation, in pixels
+MAX_SHIFT = 12
+# Offset: planes either side of the peak that set its surroundings
+PEAK_HALFWIDTH = 5
+# Shading: ADU a pixel must be above the camera baseline to count as signal
+SIGNAL_ABOVE_OFFSET = 30.0
+# Shading: fewest signal pixels in a junction's overlap
+MIN_SIGNAL_PIXELS = 5000
+# Shading: the correction is clipped to 1 +- this
+MAX_CORRECTION = 0.05
+# Scale of the median absolute deviation that matches a Gaussian's sigma
+MAD_TO_SIGMA = 1.4826
+# Fraction of a plane's rows that must have data for a column to count as valid
+COLUMN_COVERAGE = 0.5
 
 PlaneReader = Callable[[Sequence[int]], np.ndarray]
 
@@ -56,7 +70,7 @@ def _valid_cols(v: np.ndarray) -> List[Tuple[int, int]]:
     """The [start, stop) columns holding data in each plane, (0, 0) if none."""
     out = []
     for p in v:
-        idx = np.where((p != 0).mean(axis=0) > 0.5)[0]
+        idx = np.where((p != 0).mean(axis=0) > COLUMN_COVERAGE)[0]
         out.append((int(idx[0]), int(idx[-1]) + 1) if idx.size else (0, 0))
     return out
 
@@ -76,7 +90,9 @@ def _ncc(a: np.ndarray, b: np.ndarray) -> float:
     return float((a * b).sum() / d) if d > 0 else 0.0
 
 
-def _phasecorr(a: np.ndarray, b: np.ndarray, maxshift: int = 12) -> Tuple[int, int]:
+def _phasecorr(
+    a: np.ndarray, b: np.ndarray, maxshift: int = MAX_SHIFT
+) -> Tuple[int, int]:
     """The (dy, dx) shift of ``b`` onto ``a`` by phase correlation, <= ``maxshift``."""
     A = np.fft.rfft2(a)
     B = np.fft.rfft2(b)
@@ -135,7 +151,7 @@ def estimate_offset(
             return None
         x0 = max(vA[ia][0], vB[j - 1][0]) + MARGIN
         x1 = min(vA[ia][1], vB[j - 1][1]) - MARGIN
-        return (ia, x0, x1) if x1 - x0 >= 200 else None
+        return (ia, x0, x1) if x1 - x0 >= MIN_COLUMNS else None
 
     def score(s: int, dy: int = 0, dx: int = 0) -> float:
         sc = []
@@ -164,8 +180,8 @@ def estimate_offset(
         den = y0 - 2 * y1 + y2
         if den < 0:
             sub = ss[k] + 0.5 * (y0 - y2) / den
-    lo = vals[max(0, k - 5)]
-    hi = vals[min(len(vals) - 1, k + 5)]
+    lo = vals[max(0, k - PEAK_HALFWIDTH)]
+    hi = vals[min(len(vals) - 1, k + PEAK_HALFWIDTH)]
     return dict(
         s=ss[k],
         s_sub=round(sub, 2),
@@ -198,13 +214,6 @@ def measure_shading(
         Per junction, the ratio r such that slab k+1 reads r x slab k, and the
         fraction ``frac`` of the overlap with signal; ``ratio`` is None without
         enough signal.
-
-    Notes
-    -----
-    Planes are smoothed with a 5 x 5 box. Pixels count when the mean of the two
-    slabs is over 30 above the camera offset; they are selected on that mean, not
-    on one slab, so the ratio is not attenuated by regression to the mean at this
-    SNR.
     """
     info: List[Dict[str, Any]] = []
     for k in range(len(plan.slabs) - 1):
@@ -220,11 +229,11 @@ def measure_shading(
             ndi.uniform_filter(planes(i, zs).astype(np.float32), (1, 5, 5))[
                 :, :, plan.x0 : plan.x1
             ]
-            - stitch.CAMERA_OFFSET
+            - plan.camera_offset
             for i, zs in ((k, ja), (k + 1, jb))
         )
-        m = 0.5 * (a + b) > 30.0
-        if m.sum() < 5000:
+        m = 0.5 * (a + b) > SIGNAL_ABOVE_OFFSET
+        if m.sum() < MIN_SIGNAL_PIXELS:
             info.append(dict(junction=k, ratio=None, frac=None))
             continue
         r = float(b[m].sum() / a[m].sum())
@@ -249,13 +258,6 @@ def decide_offsets(
     -------
     decision: Tuple[List[int], List[str]]
         The offset of each junction and the reason for each.
-
-    Notes
-    -----
-    An estimate counts if its correlation peak stands out (contrast >= 0.03) and is
-    not at the edge of the search window. A junction with >= 3 such estimates takes
-    their median; otherwise the median over all junctions; with fewer than 3 in
-    total, the nominal step.
     """
     ok = [e for e in est if e["contrast"] >= MIN_CONTRAST and not e["edge"]]
     pooled = [e["s_sub"] for e in ok]
@@ -297,12 +299,6 @@ def decide_shading(ratios: List[Dict[str, Any]]) -> Tuple[float, str]:
     -------
     decision: Tuple[float, str]
         The ratio and the reason for it.
-
-    Notes
-    -----
-    The median ratio is applied when >= 3 junctions have signal in >= 3% of their
-    overlap and they agree (robust spread <= 0.03); otherwise 1.0, i.e. no
-    correction rather than a wrong one.
     """
     good = [r["ratio"] for r in ratios if r["ratio"] and (r["frac"] or 0) >= MIN_SIGNAL]
     if len(good) < MIN_JUNCTIONS:
@@ -313,13 +309,13 @@ def decide_shading(ratios: List[Dict[str, Any]]) -> Tuple[float, str]:
             f"fraction {min(fr, default=0):.3f}-{max(fr, default=0):.3f}"
         )
     med = float(np.median(good))
-    spread = float(1.4826 * np.median(np.abs(np.array(good) - med)))
+    spread = float(MAD_TO_SIGMA * np.median(np.abs(np.array(good) - med)))
     if spread > MAX_SPREAD:
         return 1.0, (
             f"no correction: {len(good)} junction ratios disagree "
             f"(robust spread {spread:.3f} > {MAX_SPREAD})"
         )
-    r = float(np.clip(med, 0.95, 1.05))
+    r = float(np.clip(med, 1 - MAX_CORRECTION, 1 + MAX_CORRECTION))
     return round(r, 4), (
         f"median of {len(good)} junction ratios "
         f"({min(good):.3f}-{max(good):.3f}, robust spread {spread:.3f})"
@@ -392,16 +388,6 @@ def calibrate(
     record: Dict[str, Any]
         The calibration record. Pass it, or the file, to
         ``Reader(..., calibration=...)`` to stitch.
-
-    Notes
-    -----
-    Two numbers change between acquisition protocols and cannot be read from the
-    metadata: the step between slabs in deskewed planes (the nominal step can be
-    1.5% off) and each channel's per-slab intensity ramp. Both are measured on a
-    few timepoints and decided with fixed rules (see ``decide_offsets`` and
-    ``decide_shading``), so no one has to look. Only the deskewed planes each
-    measurement needs are computed, so a calibration costs a small fraction of
-    deskewing the sample timepoints in full.
     """
     t0 = time.time()
     reader = Reader(
@@ -449,7 +435,11 @@ def calibrate(
         reader._raw_shape, px, reader._deskew["dz"], angle, reader._deskew["rows"]
     )
     plan = stitch.build_plan(
-        [geom] * len(ums), offsets, width=reader.dims.X, height=reader.dims.Y
+        [geom] * len(ums),
+        offsets,
+        width=reader.dims.X,
+        height=reader.dims.Y,
+        camera_offset=metadata.parse_camera_offset(reader._metadata),
     )
     per: Dict[int, List[Dict[str, Any]]] = {ch: [] for ch in channels}
     for tp in chosen:

@@ -3,6 +3,7 @@
 
 import json
 import pathlib
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Tuple
 
 import numpy as np
@@ -279,6 +280,27 @@ def test_stitching_requires_deskew(raw_folder: pathlib.Path) -> None:
         Reader(raw_folder, rounding="floor")
     # Raw mode plus reconstruct_mosaic falls back to the unstitched tiles in bioio
     assert BioImage(raw_folder).dims.order == "MTCZYX"
+
+
+def test_timepoint_intervals_divide_by_index_gap(
+    raw_folder: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    times = {100: t0, 101: t0 + timedelta(seconds=10), 103: t0 + timedelta(seconds=30)}
+    monkeypatch.setattr(Reader, "_times", property(lambda self: times))
+    reader = Reader(raw_folder)
+
+    assert reader._intervals == [10.0, 10.0]
+    assert reader.time_interval == timedelta(seconds=10)
+    assert reader.total_time_duration == timedelta(seconds=30)
+    assert reader.standard_metadata.imaging_datetime == t0
+    keys = {
+        m.k: m.value
+        for m in reader.ome_metadata.structured_annotations.map_annotations[0].value.ms
+    }
+    assert keys["MeasuredIntervalMeanSeconds"] == "10.0000"
+    assert keys["MeasuredIntervalN"] == "2"
+    assert keys["TimeOrigin"] == t0.isoformat()
 
 
 def test_metadata_surfaces_unstitched(raw_folder: pathlib.Path) -> None:

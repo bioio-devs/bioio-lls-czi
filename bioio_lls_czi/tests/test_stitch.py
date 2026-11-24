@@ -36,7 +36,7 @@ def test_plan_matches_production_shapes(
 ) -> None:
     g = S.probe(raw_shape, PX, DZ, 30.0, D.ROWS["all"])
     nz, ny, nx = D.deskewed_shape(raw_shape, PX, DZ)
-    plan = S.build_plan([g] * 4, offsets, width=nx, height=ny)
+    plan = S.build_plan([g] * 4, offsets, width=nx, height=ny, camera_offset=100.0)
     assert (plan.nz, plan.ny, plan.x1 - plan.x0) == expected
     assert all(o > 0 for o in plan.overlaps)
 
@@ -44,12 +44,12 @@ def test_plan_matches_production_shapes(
 def test_plan_rejects_gaps() -> None:
     g = S.SlabGeometry(nz=10, lo=1, hi=9, cx0=0.0, cx1=20.0, cslope=0.0)
     with pytest.raises(RuntimeError, match="do not meet"):
-        S.build_plan([g, g], [12], width=20, height=4)
+        S.build_plan([g, g], [12], width=20, height=4, camera_offset=100.0)
 
 
 def _small_plan() -> S.Plan:
     g = S.SlabGeometry(nz=10, lo=1, hi=9, cx0=2.0, cx1=18.0, cslope=0.5)
-    return S.build_plan([g, g, g], [6, 6], width=20, height=4)
+    return S.build_plan([g, g, g], [6, 6], width=20, height=4, camera_offset=100.0)
 
 
 def test_stitch_covers_every_plane_from_the_slabs_that_reach_it() -> None:
