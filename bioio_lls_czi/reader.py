@@ -233,8 +233,7 @@ class Reader(BaseReader):
     timepoint, first slab); ``files`` lists every file with its acquisition time and
     stage position (headers read on first access); ``file_metadata(T=, M=)`` is one
     file's full XML; ``ome_metadata`` describes the image the selected mode returns
-    with one Plane per (timepoint, slab); ``zarr_attributes`` is the per-slab record
-    a converter writes into an OME-Zarr's root attributes.
+    with one Plane per (timepoint, slab).
     """
 
     _xarray_dask_data: Optional["xr.DataArray"] = None
@@ -568,60 +567,6 @@ class Reader(BaseReader):
                 annotation,
             )
         return self._ome
-
-    @property
-    def zarr_attributes(self) -> Dict[str, Any]:
-        """
-        The ``lls`` record for an OME-Zarr's root attributes: every timepoint's
-        slabs with their file, first stitched plane, start time, seconds since the
-        acquisition's first slab, and stage X, Y and focus position, plus the
-        processing settings and measured interval. Readable by any zarr tool.
-        """
-        headers = self._read_headers()
-        timing = self._timing
-        plan = self.plan if self._deskew is not None else None
-        per_timepoint = []
-        for t, group in self._files.groupby("T"):
-            group = group.sort_values("M")
-            tp = int(group["timepoint"].iloc[0])
-            first_time = headers[group["path"].iloc[0]].time
-            slabs = []
-            for row in group.itertuples():
-                h = headers[row.path]
-                slabs.append(
-                    dict(
-                        file=os.path.basename(row.path),
-                        first_plane=(
-                            plan.z0[row.M] + plan.slabs[row.M].lo - plan.zmin
-                            if plan
-                            else None
-                        ),
-                        acquired=h.time.isoformat() if h.time else None,
-                        delta_t_s=timing.since(h.time),
-                        stage_x_y_focus_um=[h.stage_x, h.stage_y, h.focus],
-                    )
-                )
-            per_timepoint.append(
-                dict(
-                    index=int(t),
-                    timepoint=tp,
-                    acquired=first_time.isoformat() if first_time else None,
-                    delta_t_s=timing.since(first_time),
-                    slabs=slabs,
-                )
-            )
-        return {
-            "lls": {
-                "namespace": metadata_module.NAMESPACE,
-                "writer": f"bioio-lls-czi {__version__}",
-                "source_folder": self._path,
-                "time_origin": timing.origin.isoformat() if timing.origin else None,
-                "measured_interval_s": timing.stats(),
-                "processing": self._processing(),
-                "channels": [str(n) for n in (self._channel_names or [])],
-                "per_timepoint": per_timepoint,
-            }
-        }
 
     @property
     def standard_metadata(self) -> StandardMetadata:

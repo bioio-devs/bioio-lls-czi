@@ -95,8 +95,6 @@ img.get_image_dask_data("ZYX", T=0, C=1)
   and the source file list.
 - `img.standard_metadata`: sizes and pixel sizes of the selected mode, the mean
   measured interval between timepoints and the total duration.
-- `img.reader.zarr_attributes`: the `lls` record for an OME-Zarr's root attributes,
-  with every timepoint's slabs so a converted store keeps the per-slab timing.
 
 ## Notes
 * Construction reads no pixels. In raw and deskew mode one dask chunk is one

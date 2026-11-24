@@ -302,14 +302,6 @@ def test_metadata_surfaces_unstitched(raw_folder: pathlib.Path) -> None:
     assert keys["Deskew"].startswith("none") and "Stitch.Offsets" not in keys
     assert keys["Source.TP101.Slab2"].endswith(".czi")
 
-    attrs = reader.zarr_attributes["lls"]
-    assert len(attrs["per_timepoint"]) == len(TIMEPOINTS)
-    assert attrs["per_timepoint"][1]["timepoint"] == TIMEPOINTS[1]
-    assert [s["first_plane"] for s in attrs["per_timepoint"][0]["slabs"]] == [
-        None
-    ] * len(SLAB_UMS)
-    assert attrs["channels"] == list(CHANNEL_NAMES)
-
     std = reader.standard_metadata
     assert std.dimensions_present == "TCMZYX" and std.image_size_z == reader.dims.Z
     assert std.timelapse_interval is None
@@ -335,9 +327,7 @@ def test_metadata_surfaces_stitched(raw_folder: pathlib.Path) -> None:
     assert keys["Stitch.OffsetSource"] == "calibration"
     assert keys["Stitch.Rounding"] == "trunc"
 
-    attrs = reader.zarr_attributes["lls"]
-    assert [s["first_plane"] for s in attrs["per_timepoint"][0]["slabs"]] == firsts
-    assert attrs["processing"]["Stitch.Shading"] == "C0=1.0000,C1=0.9900"
+    assert keys["Stitch.Shading"] == "C0=1.0000,C1=0.9900"
 
     std = reader.standard_metadata
     assert std.dimensions_present == "TCZYX"
