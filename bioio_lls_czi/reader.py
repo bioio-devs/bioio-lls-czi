@@ -157,6 +157,9 @@ class Reader(BaseReader):
     angle: float
         Light-sheet angle to the coverslip in degrees; not in the CZI metadata.
         Default: 30
+    backend: str
+        Where the deskew runs: "numpy" or "opencl" (needs pyopencl,
+        ``pip install bioio-lls-czi[gpu]``). Speed only. Default: "numpy"
     calibration: Optional[Union[types.PathLike, Dict[str, Any]]]
         Slab offsets and per-channel brightness ratios, as ``calibrate()`` writes
         them (a calibration.json path or the record itself). Used to stitch the
@@ -217,6 +220,7 @@ class Reader(BaseReader):
         deskew: bool = False,
         deskew_rows: str = "zen",
         angle: float = deskew_module.ANGLE,
+        backend: str = "numpy",
         calibration: Optional[Union[types.PathLike, Dict[str, Any]]] = None,
         shading: bool = True,
         rounding: str = "trunc",
@@ -230,6 +234,10 @@ class Reader(BaseReader):
             raise ValueError(
                 f"deskew_rows must be one of {tuple(deskew_module.ROWS)}, "
                 f"got {deskew_rows!r}"
+            )
+        if backend not in deskew_module.BACKENDS:
+            raise ValueError(
+                f"backend must be one of {deskew_module.BACKENDS}, got {backend!r}"
             )
 
         self._fs, self._path = io_utils.pathlike_to_fs(
@@ -285,6 +293,7 @@ class Reader(BaseReader):
                 dz=raw_px_sizes.Z,
                 angle=angle,
                 rows=deskew_module.ROWS[deskew_rows],
+                backend=backend,
             )
             self._slab_shape = deskew_module.deskewed_shape(
                 raw_shape, raw_px_sizes.X, raw_px_sizes.Z, angle
@@ -397,6 +406,7 @@ class Reader(BaseReader):
         out["Deskew"] = "linear interpolation along the scan onto ZEN's isotropic grid"
         out["Deskew.Rows"] = self._deskew_rows
         out["Deskew.AngleDeg"] = f"{self._deskew['angle']:g} (assumed; not in the CZI)"
+        out["Deskew.Backend"] = self._deskew["backend"]
         if not self._stitching:
             return out
         plan = self.plan

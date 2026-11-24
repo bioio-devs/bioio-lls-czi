@@ -307,6 +307,7 @@ def calibrate(
     samples: int = 6,
     deskew_rows: str = "zen",
     angle: float = deskew_module.ANGLE,
+    backend: str = "numpy",
     output: Optional[types.PathLike] = None,
     fs_kwargs: Dict[str, Any] = {},
 ) -> Dict[str, Any]:
@@ -316,7 +317,7 @@ def calibrate(
 
     Returns the calibration record and, when ``output`` is given, writes it there
     as JSON. Pass the record (or the file) to ``Reader(..., calibration=...)`` to
-    stitch. ``deskew_rows`` and ``angle`` are the reader's deskew
+    stitch. ``deskew_rows``, ``angle`` and ``backend`` are the reader's deskew
     settings; use the same ones when stitching.
     """
     t0 = time.time()
@@ -325,6 +326,7 @@ def calibrate(
         deskew=True,
         deskew_rows=deskew_rows,
         angle=angle,
+        backend=backend,
         fs_kwargs=fs_kwargs,
     )
     assert reader._deskew is not None
