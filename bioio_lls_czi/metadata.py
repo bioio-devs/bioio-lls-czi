@@ -1,26 +1,14 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 
-"""
-Acquisition metadata of an LLS7 slab series: what each CZI header says about when
-and where its slab was taken, what is the same for every file (channels,
-instrument), and the OME document for the image the reader returns.
-
-Ported from LLS-Deskew-Stitch ome_metadata.py (feat/ome-metadata-lazy). Headers are
-read without the subblock directory, so a file costs the same whatever its size
-(about 570 KB each). ZEN's AcquisitionMode "LatticeLightsheet" is no OME value, so
-closed vocabularies map to Other and the original word goes to the annotation.
-"""
-
 import enum
 import re
 import struct
-import typing
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Type
 from xml.etree import ElementTree as ET
 
 import numpy as np
@@ -31,32 +19,64 @@ from ome_types import model as ome
 ###############################################################################
 
 NAMESPACE = "https://github.com/bioio-devs/bioio-lls-czi/lls"
-READ_WORKERS = 16  # header reads on a share are latency-bound, not bandwidth-bound
 
-_SEGMENT = struct.Struct("<16sqq")  # id, allocated size, used size
-_FILE_HEADER = struct.Struct("<iiii16s16siqqiq")  # [8] = metadata segment position
+# id, allocated size, used size
+_SEGMENT = struct.Struct("<16sqq")
+# [8] is the metadata segment position
+_FILE_HEADER = struct.Struct("<iiii16s16siqqiq")
 
 ###############################################################################
 
 
 def _segment(f: Any, position: int, want: bytes) -> int:
-    """Offset of the data of the ZISRAW segment at ``position``, checking its id."""
+    """
+    Find the data of a ZISRAW segment, checking its id.
+
+    Parameters
+    ----------
+    f: Any
+        The open binary file.
+    position: int
+        Byte offset of the segment.
+    want: bytes
+        The segment id expected there.
+
+    Returns
+    -------
+    offset: int
+        Byte offset of the segment's data.
+    """
     f.seek(position)
-    head = f.read(_SEGMENT.size)
-    got = _SEGMENT.unpack(head)[0].rstrip(b"\0") if len(head) == _SEGMENT.size else b""
+    got = _SEGMENT.unpack(f.read(_SEGMENT.size))[0].rstrip(b"\0")
     if got != want:
         raise ValueError(
             f"no {want.decode()} segment at byte {position} (found {got!r}); "
-            "truncated or not a CZI"
+            "not a CZI"
         )
     return position + _SEGMENT.size
 
 
 def read_czi_xml(fs: AbstractFileSystem, path: str) -> str:
     """
-    A CZI's file-level XML from its header alone: the ZISRAWFILE segment at byte 0
-    points at the ZISRAWMETADATA segment, whose XML follows 256 bytes of sizes and
-    padding. Nothing else of the file is read.
+    Read a CZI's file-level XML from its header alone.
+
+    Parameters
+    ----------
+    fs: AbstractFileSystem
+        The filesystem holding the file.
+    path: str
+        Path to the CZI.
+
+    Returns
+    -------
+    xml: str
+        The file-level XML.
+
+    Notes
+    -----
+    The ZISRAWFILE segment at byte 0 points at the ZISRAWMETADATA segment, whose XML
+    follows 256 bytes of sizes and padding. Nothing else of the file is read, so a
+    file costs the same whatever its size.
     """
     with fs.open(path, "rb") as f:
         try:
@@ -73,8 +93,18 @@ def read_czi_xml(fs: AbstractFileSystem, path: str) -> str:
 
 def parse_time(text: Optional[str]) -> Optional[datetime]:
     """
-    ZEN's ISO-8601 timestamp. ZEN writes 7 fractional digits and a trailing Z;
-    Python takes 6, so both are normalised here.
+    Parse ZEN's ISO-8601 timestamp.
+
+    Parameters
+    ----------
+    text: Optional[str]
+        The timestamp. ZEN writes 7 fractional digits and a trailing Z; Python
+        takes 6, so both are normalised here.
+
+    Returns
+    -------
+    time: Optional[datetime]
+        The time, or None if there is none or it does not parse.
     """
     value = (text or "").strip()
     if value.endswith(("Z", "z")):
@@ -87,7 +117,7 @@ def parse_time(text: Optional[str]) -> Optional[datetime]:
 
 
 def _local(root: ET.Element) -> ET.Element:
-    """A copy with namespaces dropped, so one set of paths reads every ZEN version."""
+    """Copy an XML tree with namespaces dropped, so one set of paths reads any ZEN."""
     root = deepcopy(root)
     for el in root.iter():
         el.tag = el.tag.rpartition("}")[2]
@@ -95,12 +125,14 @@ def _local(root: ET.Element) -> ET.Element:
 
 
 def _text(node: Optional[ET.Element], path: str) -> Optional[str]:
+    """The stripped text at ``path`` under ``node``, or None if empty or missing."""
     found = node.find(path) if node is not None else None
     value = (found.text or "").strip() if found is not None else ""
     return value or None
 
 
 def _num(node: Optional[ET.Element], path: str) -> Optional[float]:
+    """The number at ``path`` under ``node``, or None if missing or not a number."""
     try:
         return float(_text(node, path))  # type: ignore[arg-type]
     except (TypeError, ValueError):
@@ -110,9 +142,23 @@ def _num(node: Optional[ET.Element], path: str) -> Optional[float]:
 @dataclass
 class Header:
     """
-    What differs from one slab CZI to the next: when it was acquired and where the
-    stage and focus drive were (um). Stage and focus live in HardwareSetting, ZEN's
-    snapshot of the hardware when the file started.
+    What differs from one slab CZI to the next.
+
+    Parameters
+    ----------
+    time: Optional[datetime]
+        When the slab was acquired.
+    stage_x: Optional[float]
+        Stage X position in um.
+    stage_y: Optional[float]
+        Stage Y position in um.
+    focus: Optional[float]
+        Focus drive position in um.
+
+    Notes
+    -----
+    Stage and focus live in HardwareSetting, ZEN's snapshot of the hardware when the
+    file started.
     """
 
     time: Optional[datetime] = None
@@ -122,11 +168,19 @@ class Header:
 
 
 def parse_header(root: ET.Element) -> Header:
+    """
+    Parameters
+    ----------
+    root: ET.Element
+        A slab CZI's file-level XML.
+
+    Returns
+    -------
+    header: Header
+        The slab's acquisition time and stage and focus positions.
+    """
     root = _local(root)
     hw = {
-        pc.get("Id"): pc
-        for pc in root.iterfind("./Metadata/HardwareSetting/ParameterCollection")
-    } or {
         pc.get("Id"): pc
         for pc in root.iterfind(".//HardwareSetting/ParameterCollection")
     }
@@ -139,10 +193,27 @@ def parse_header(root: ET.Element) -> Header:
     )
 
 
-def read_headers(
-    fs: AbstractFileSystem, paths: Sequence[str], workers: int = READ_WORKERS
-) -> Dict[str, Header]:
-    """path -> Header, read concurrently. An unreadable file gets an empty Header."""
+def read_headers(fs: AbstractFileSystem, paths: Sequence[str]) -> Dict[str, Header]:
+    """
+    Read the headers of slab CZIs concurrently.
+
+    Parameters
+    ----------
+    fs: AbstractFileSystem
+        The filesystem holding the files.
+    paths: Sequence[str]
+        Paths to the CZIs.
+
+    Returns
+    -------
+    headers: Dict[str, Header]
+        The header of each path. An unreadable file gets an empty Header.
+
+    Notes
+    -----
+    Reads on a share are latency-bound, not bandwidth-bound, so 16 threads read at
+    once.
+    """
 
     def one(path: str) -> Tuple[str, Header]:
         try:
@@ -150,28 +221,78 @@ def read_headers(
         except (OSError, ValueError, ET.ParseError):
             return path, Header()
 
-    with ThreadPoolExecutor(max(1, workers)) as ex:
-        return dict(ex.map(one, dict.fromkeys(paths)))
+    with ThreadPoolExecutor(16) as ex:
+        return dict(ex.map(one, paths))
 
 
 @dataclass
 class ChannelInfo:
+    """
+    One channel's settings as ZEN records them.
+
+    Parameters
+    ----------
+    name: Optional[str]
+        Channel name.
+    fluor: Optional[str]
+        Fluorophore.
+    excitation_nm: Optional[float]
+        Excitation wavelength in nm.
+    emission_nm: Optional[float]
+        Emission wavelength in nm.
+    exposure_ms: Optional[float]
+        Exposure time in ms.
+    color: Optional[str]
+        Display color, ZEN's #AARRGGBB.
+    acquisition_mode: Optional[str]
+        Acquisition mode, such as LatticeLightsheet (not an OME value).
+    contrast_method: Optional[str]
+        Contrast method.
+    illumination_type: Optional[str]
+        Illumination type.
+    detector: Optional[str]
+        ZEN's Detector Id.
+    binning: Optional[str]
+        Binning, ZEN's "1,1".
+    laser_nm: Optional[float]
+        Wavelength of the laser exciting the channel in nm.
+    """
+
     name: Optional[str] = None
     fluor: Optional[str] = None
     excitation_nm: Optional[float] = None
     emission_nm: Optional[float] = None
     exposure_ms: Optional[float] = None
-    color: Optional[str] = None  # ZEN's #AARRGGBB
-    acquisition_mode: Optional[str] = None  # e.g. LatticeLightsheet (not an OME value)
+    color: Optional[str] = None
+    acquisition_mode: Optional[str] = None
     contrast_method: Optional[str] = None
     illumination_type: Optional[str] = None
     detector: Optional[str] = None
-    binning: Optional[str] = None  # ZEN's "1,1"
+    binning: Optional[str] = None
     laser_nm: Optional[float] = None
 
 
 @dataclass
 class Objective:
+    """
+    The objective the image was detected through.
+
+    Parameters
+    ----------
+    model: Optional[str]
+        Manufacturer model, or the objective's name.
+    magnification: Optional[float]
+        Nominal magnification.
+    na: Optional[float]
+        Numerical aperture.
+    immersion: Optional[str]
+        Immersion medium.
+    refractive_index: Optional[float]
+        Refractive index of the immersion medium.
+    working_distance_um: Optional[float]
+        Working distance in um.
+    """
+
     model: Optional[str] = None
     magnification: Optional[float] = None
     na: Optional[float] = None
@@ -182,22 +303,53 @@ class Objective:
 
 @dataclass
 class Source:
-    """What is the same for every timepoint, read once from one slab CZI."""
+    """
+    What is the same for every timepoint, read once from one slab CZI.
+
+    Parameters
+    ----------
+    microscope: Optional[str]
+        Microscope name.
+    objective: Optional[Objective]
+        The detection objective.
+    channels: List[ChannelInfo]
+        Per-channel settings.
+    zen_version: Optional[str]
+        ZEN application version.
+    detectors: Dict[str, str]
+        ZEN Detector Id to detector name.
+    bits: Optional[int]
+        Bits per pixel component.
+    """
 
     microscope: Optional[str] = None
     objective: Optional[Objective] = None
     channels: List[ChannelInfo] = field(default_factory=list)
     zen_version: Optional[str] = None
-    detectors: Dict[str, str] = field(default_factory=dict)  # ZEN Detector Id -> name
+    detectors: Dict[str, str] = field(default_factory=dict)
     bits: Optional[int] = None
 
 
 def _detection_objective(root: ET.Element) -> Optional[Objective]:
     """
-    The objective the image was detected through, not the first one listed: a
-    lattice CZI declares the illumination objective before the detection one. ZEN
-    names the imaging one in Information/Image/ObjectiveSettings/ObjectiveRef;
-    without the reference, take the highest NA.
+    Find the objective the image was detected through.
+
+    Parameters
+    ----------
+    root: ET.Element
+        A slab CZI's namespace-free XML.
+
+    Returns
+    -------
+    objective: Optional[Objective]
+        The detection objective, or None if the XML declares none.
+
+    Notes
+    -----
+    The first objective listed is not the one: a lattice CZI declares the
+    illumination objective before the detection one. ZEN names the imaging one in
+    Information/Image/ObjectiveSettings/ObjectiveRef; without the reference, the
+    highest NA is taken.
     """
     nodes = [n for n in root.iterfind(".//Instrument/Objectives/Objective") if len(n)]
     if not nodes:
@@ -219,6 +371,17 @@ def _detection_objective(root: ET.Element) -> Optional[Objective]:
 
 
 def parse_source(root: ET.Element) -> Source:
+    """
+    Parameters
+    ----------
+    root: ET.Element
+        A slab CZI's file-level XML.
+
+    Returns
+    -------
+    source: Source
+        What is the same for every timepoint: instrument, objective and channels.
+    """
     root = _local(root)
     channels = []
     for node in root.iterfind(".//Information/Image/Dimensions/Channels/Channel"):
@@ -265,23 +428,24 @@ def parse_source(root: ET.Element) -> Source:
     )
 
 
-def _enum(model: Any, name: str, value: Optional[str]) -> Any:
+def _enum(kind: Type[enum.Enum], value: Optional[str]) -> Any:
     """
-    ZEN's word as the OME enum the field takes, or Other when OME's closed
-    vocabulary lacks it (LatticeLightsheet is no OME AcquisitionMode).
+    Map ZEN's word onto an OME enum.
+
+    Parameters
+    ----------
+    kind: Type[enum.Enum]
+        The OME enum the field takes.
+    value: Optional[str]
+        ZEN's word.
+
+    Returns
+    -------
+    member: Any
+        The enum member the field takes, Other when OME's closed vocabulary lacks
+        the word (LatticeLightsheet is no OME AcquisitionMode), or None.
     """
     if not value:
-        return None
-    annotation = model.model_fields[name].annotation
-    kind = next(
-        (
-            a
-            for a in (annotation, *typing.get_args(annotation))
-            if isinstance(a, type) and issubclass(a, enum.Enum)
-        ),
-        None,
-    )
-    if kind is None:
         return None
     norm = value.lower().replace(" ", "")
     for member in kind:
@@ -291,6 +455,7 @@ def _enum(model: Any, name: str, value: Optional[str]) -> Any:
 
 
 def _color(zen: Optional[str]) -> Optional[ome.Color]:
+    """ZEN's #AARRGGBB as an OME color, or None if it does not parse."""
     v = (zen or "").lstrip("#")
     v = v[2:] if len(v) == 8 else v  # ZEN leads with alpha; OME's is RGBA
     try:
@@ -301,18 +466,32 @@ def _color(zen: Optional[str]) -> Optional[ome.Color]:
 
 @dataclass
 class Timing:
-    """Acquisition times of the timepoints (their first slab) and what they imply."""
+    """
+    Acquisition times of the timepoints (their first slab) and what they imply.
 
-    times: Dict[int, datetime]  # timepoint -> time its first slab started
-    origin: Optional[datetime]  # DeltaT counts from here: the earliest time
+    Parameters
+    ----------
+    times: Dict[int, datetime]
+        Timepoint to the time its first slab started.
+    origin: Optional[datetime]
+        The earliest time, which DeltaT counts from.
+    """
+
+    times: Dict[int, datetime]
+    origin: Optional[datetime]
 
     def since(self, t: Optional[datetime]) -> Optional[float]:
+        """Seconds from the origin to ``t``, or None if either is unknown."""
         return (t - self.origin).total_seconds() if t and self.origin else None
 
     def intervals(self) -> List[float]:
         """
-        Seconds between consecutive timepoints that have a clock, divided by their
-        index gap so a skipped timepoint does not report a double-length interval.
+        Returns
+        -------
+        intervals: List[float]
+            Seconds between consecutive timepoints that have a clock, divided by
+            their index gap so a skipped timepoint does not report a double-length
+            interval.
         """
         order = sorted(self.times)
         return [
@@ -321,6 +500,13 @@ class Timing:
         ]
 
     def stats(self) -> Dict[str, float]:
+        """
+        Returns
+        -------
+        stats: Dict[str, float]
+            The mean, median, min, max, stdev and count of the intervals; empty
+            when there are none.
+        """
         iv = self.intervals()
         if not iv:
             return {}
@@ -335,13 +521,37 @@ class Timing:
 
 
 def build_timing(times: Dict[int, Optional[datetime]]) -> Timing:
+    """
+    Parameters
+    ----------
+    times: Dict[int, Optional[datetime]]
+        Timepoint to the time its first slab started; None where unknown.
+
+    Returns
+    -------
+    timing: Timing
+        The known times, with the earliest as origin.
+    """
     known = {tp: t for tp, t in times.items() if t is not None}
     return Timing(known, min(known.values()) if known else None)
 
 
 @dataclass
 class ImageSpec:
-    """One OME Image: its id, name, T C Z Y X shape and the Planes to attach."""
+    """
+    One OME Image.
+
+    Parameters
+    ----------
+    id: str
+        The Image id.
+    name: str
+        The Image name.
+    shape: Tuple[int, int, int, int, int]
+        The T C Z Y X shape.
+    planes: List[ome.Plane]
+        The Planes to attach.
+    """
 
     id: str
     name: str
@@ -359,7 +569,40 @@ def build_ome(
     acquisition_date: Optional[datetime],
     annotation: Dict[str, str],
 ) -> OME:
-    """The OME document: every Image shares the channels, instrument and annotation."""
+    """
+    Build the OME document for the image the reader returns.
+
+    Parameters
+    ----------
+    images: Sequence[ImageSpec]
+        The Images to describe.
+    source: Source
+        Instrument, objective and channel settings from the ZEN header.
+    channel_names: Sequence[str]
+        The name of each channel.
+    dtype: np.dtype
+        The pixel data type.
+    physical_sizes_zyx: Tuple[float, float, float]
+        Physical pixel sizes for Z, Y and X in um.
+    time_increment_s: Optional[float]
+        Seconds between timepoints.
+    acquisition_date: Optional[datetime]
+        When the acquisition started.
+    annotation: Dict[str, str]
+        Key-value pairs for the MapAnnotation.
+
+    Returns
+    -------
+    ome: OME
+        The OME document. Every Image shares the channels, instrument and
+        annotation.
+
+    Notes
+    -----
+    ZEN's words are mapped onto OME's closed vocabularies; those OME lacks, such as
+    AcquisitionMode "LatticeLightsheet", become Other and the original word goes to
+    the annotation.
+    """
     um = ome.UnitsLength.MICROMETER
     instrument = ome.Instrument(id="Instrument:0")
     if source.microscope:
@@ -373,7 +616,7 @@ def build_ome(
                 model=o.model,
                 nominal_magnification=o.magnification,
                 lens_na=o.na,
-                immersion=_enum(ome.Objective, "immersion", o.immersion),
+                immersion=_enum(ome.Objective_Immersion, o.immersion),
                 working_distance=o.working_distance_um,
                 working_distance_unit=um,
             )
@@ -381,7 +624,7 @@ def build_ome(
         objective_settings = ome.ObjectiveSettings(
             id="Objective:0",
             refractive_index=o.refractive_index,
-            medium=_enum(ome.ObjectiveSettings, "medium", o.immersion),
+            medium=_enum(ome.ObjectiveSettings_Medium, o.immersion),
         )
 
     def channels(image_index: int) -> List[ome.Channel]:
@@ -403,13 +646,11 @@ def build_ome(
                 ch.emission_wavelength_unit = ome.UnitsLength.NANOMETER
             ch.color = _color(z.color) or ch.color
             ch.acquisition_mode = _enum(
-                ome.Channel, "acquisition_mode", z.acquisition_mode
+                ome.Channel_AcquisitionMode, z.acquisition_mode
             )
-            ch.contrast_method = _enum(
-                ome.Channel, "contrast_method", z.contrast_method
-            )
+            ch.contrast_method = _enum(ome.Channel_ContrastMethod, z.contrast_method)
             ch.illumination_type = _enum(
-                ome.Channel, "illumination_type", z.illumination_type
+                ome.Channel_IlluminationType, z.illumination_type
             )
             if z.detector:
                 detector_id = f"Detector:{i}"
@@ -423,9 +664,7 @@ def build_ome(
                 ch.detector_settings = ome.DetectorSettings(
                     id=detector_id,
                     binning=_enum(
-                        ome.DetectorSettings,
-                        "binning",
-                        z.binning.replace(",", "x") if z.binning else None,
+                        ome.Binning, z.binning.replace(",", "x") if z.binning else None
                     ),
                 )
             if z.laser_nm is not None:
@@ -500,22 +739,40 @@ def plane(
     the_z: int,
     the_t: int,
     delta_t_s: Optional[float],
-    header: Optional[Header],
+    header: Header,
     exposure_ms: Optional[float],
 ) -> ome.Plane:
-    """One Plane carrying a slab's start time (s since the origin), stage and focus."""
+    """
+    Build the Plane of one slab.
+
+    Parameters
+    ----------
+    the_z: int
+        The Plane's Z index.
+    the_t: int
+        The Plane's T index.
+    delta_t_s: Optional[float]
+        The slab's start time in seconds since the origin.
+    header: Header
+        The slab's header, for its stage and focus positions.
+    exposure_ms: Optional[float]
+        Exposure time in ms.
+
+    Returns
+    -------
+    plane: ome.Plane
+        A Plane carrying the start time, stage and focus.
+    """
     p = ome.Plane(the_z=the_z, the_c=0, the_t=the_t)
     if delta_t_s is not None:
         p.delta_t, p.delta_t_unit = delta_t_s, ome.UnitsTime.SECOND
-    if header is not None:
-        for axis, v in (
-            ("x", header.stage_x),
-            ("y", header.stage_y),
-            ("z", header.focus),
-        ):
-            if v is not None:
-                setattr(p, f"position_{axis}", v)
-                setattr(p, f"position_{axis}_unit", ome.UnitsLength.MICROMETER)
+    um = ome.UnitsLength.MICROMETER
+    if header.stage_x is not None:
+        p.position_x, p.position_x_unit = header.stage_x, um
+    if header.stage_y is not None:
+        p.position_y, p.position_y_unit = header.stage_y, um
+    if header.focus is not None:
+        p.position_z, p.position_z_unit = header.focus, um
     if exposure_ms is not None:
         p.exposure_time, p.exposure_time_unit = exposure_ms, ome.UnitsTime.MILLISECOND
     return p

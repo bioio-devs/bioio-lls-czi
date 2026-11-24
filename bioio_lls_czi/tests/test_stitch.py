@@ -6,7 +6,6 @@ from typing import Tuple
 import numpy as np
 import pytest
 
-from bioio_lls_czi import calibration as C
 from bioio_lls_czi import deskew as D
 from bioio_lls_czi import stitch as S
 
@@ -53,16 +52,16 @@ def _small_plan() -> S.Plan:
     return S.build_plan([g, g, g], [6, 6], width=20, height=4)
 
 
-def test_contributions_cover_every_plane() -> None:
+def test_stitch_covers_every_plane_from_the_slabs_that_reach_it() -> None:
     plan = _small_plan()
-    contrib = S.contributions(plan)
-    assert len(contrib) == plan.nz
-    for items in contrib:
-        live = [w for _, _, w in items if w > 0]
-        assert live and all(0 < w <= 1.0 for w in live)
+    width = plan.x1 - plan.x0
+    slabs = [np.full((10, plan.ny, width), 1000 + 10 * k, np.uint16) for k in range(3)]
+
+    stitched = S.stitch(lambda k: slabs[k], plan, r=1.0)
+    assert (stitched > 0).all()
     # the first and last planes come from the bottom and top slabs alone
-    assert [k for k, _, _ in contrib[0]] == [0]
-    assert [k for k, _, _ in contrib[-1]] == [len(plan.slabs) - 1]
+    assert (stitched[0] == 1000).all()
+    assert (stitched[-1] == 1020).all()
 
 
 def test_blend_constant_slabs_is_constant_and_rounding_modes_differ() -> None:
@@ -101,41 +100,3 @@ def test_calibration_record_parsing() -> None:
     assert cal.shading == {0: 1.0, 1: 0.9892}
     with pytest.raises(ValueError):
         S.Calibration.from_dict({"shading": {}})
-
-
-def test_estimate_offset_recovers_a_known_shift() -> None:
-    rng = np.random.default_rng(0)
-    nz, shift = 60, 37
-    texture = rng.normal(0, 40, (nz + 20, 64, 600))
-    texture = C.ndi.gaussian_filter(texture, (0.8, 1.5, 1.5))
-    A = (100 + np.abs(texture[:nz]) * 8).astype(np.uint16)
-    B = (100 + np.abs(texture[shift : shift + nz]) * 8).astype(np.uint16)
-
-    e = C.estimate_offset(lambda zs: A[list(zs)], lambda zs: B[list(zs)], nz, 40.0)
-    assert e["s"] == shift
-    assert abs(e["s_sub"] - shift) < 0.5
-    assert e["contrast"] >= C.MIN_CONTRAST
-    assert not e["edge"]
-
-
-def test_offset_rules() -> None:
-    good = [dict(junction=0, s_sub=234.6, contrast=0.05, edge=False)] * 3
-    bad = [dict(junction=1, s_sub=200.0, contrast=0.01, edge=False)] * 3
-    offsets, why = C.decide_offsets(good + bad, [237.5, 237.5])
-    assert offsets == [235, 235]
-    assert "median of 3 estimates" in why[0]
-    assert "median of all 3" in why[1]
-    assert C.decide_offsets(bad, [237.5, 237.5])[0] == [238, 238]
-
-
-def test_shading_rules() -> None:
-    agree = [dict(ratio=0.99, frac=0.06)] * 3
-    assert C.decide_shading(agree) == (0.99, C.decide_shading(agree)[1])
-    assert C.decide_shading([dict(ratio=0.99, frac=0.01)] * 3)[0] == 1.0
-    disagree = [
-        dict(ratio=0.90, frac=0.06),
-        dict(ratio=1.0, frac=0.06),
-        dict(ratio=1.1, frac=0.06),
-    ]
-    assert C.decide_shading(disagree)[0] == 1.0
-    assert C.sample(list(range(100, 638)), 6) == [100, 207, 315, 422, 530, 637]

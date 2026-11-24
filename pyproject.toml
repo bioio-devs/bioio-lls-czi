@@ -34,6 +34,7 @@ dependencies = [
   "dask[array]>=2021.4.1",
   "fsspec>=2022.8.0",
   "numpy>=1.21",
+  "ome-types>=0.3.4",
   "pandas>=1.1.3",
   "scipy>=1.7",
   "xarray>=2022.6.0",
@@ -57,7 +58,6 @@ test = [
   "pylibCZIrw>=4.0.0",
   "pytest>=5.4.3",
   "pytest-cov>=2.9.0",
-  "pytest-raises>=0.11",
 ]
 
 # entry points

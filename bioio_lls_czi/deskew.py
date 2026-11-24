@@ -1,21 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 
-"""
-Deskew a Lattice Lightsheet 7 raw stack onto the grid ZEN uses.
-
-For a raw stack of (nz, ny, nx) planes acquired at ``dz`` um along the scan with
-``px`` um pixels and a sheet at ``angle`` to the coverslip:
-
-    Y_d = x_r
-    Z_d = (ny - y_r) * sin(angle)                  -> ny * sin(angle) planes
-    X_d = W - (dz/px) * z_r - cos(angle) * y_r,    W = nz*dz/px + ny*cos(angle)
-
-Only z_r is fractional, so the resampling is a one-dimensional linear interpolation
-along the scan axis; y_r and x_r are hit exactly. Ported from LLS-Deskew-Stitch
-deskew.py, where the transform was confirmed against ZEN's output bead by bead.
-"""
-
 import os
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Optional, Sequence, Tuple
@@ -49,10 +34,30 @@ ROWS: Dict[str, RowWeights] = {
 def geometry(
     nz: int, ny: int, px: float, dz: float, angle: float = ANGLE
 ) -> Tuple[float, float, float, int, int]:
-    """(shear per raw plane, cos term per raw y, sin term, output nz, output nx)."""
+    """
+    Compute the deskew geometry of a raw stack.
+
+    Parameters
+    ----------
+    nz: int
+        Number of raw scan planes.
+    ny: int
+        Raw rows per plane.
+    px: float
+        Lateral pixel size in um.
+    dz: float
+        Scan step in um.
+    angle: float
+        Light-sheet angle to the coverslip in degrees.
+
+    Returns
+    -------
+    geometry: Tuple[float, float, float, int, int]
+        The shear per raw plane, the cos term per raw y, the sin term, the output
+        nz and the output nx.
+    """
     # b and s stay numpy float64 scalars on purpose: under NumPy 2 promotion they
-    # carry the float32 planes to float64 exactly as LLS-Deskew-Stitch deskew.py
-    # does, which keeps the output bit-identical to it (a Python float would not).
+    # carry the float32 planes to float64, which a Python float would not
     a = dz / px  # deskewed x per raw z plane
     b = np.cos(np.deg2rad(angle))  # deskewed x per raw y
     s = np.sin(np.deg2rad(angle))  # deskewed z per raw y
@@ -64,7 +69,23 @@ def geometry(
 def deskewed_shape(
     raw_shape: Tuple[int, int, int], px: float, dz: float, angle: float = ANGLE
 ) -> Tuple[int, int, int]:
-    """(Z, Y, X) of the deskewed stack for a raw (nz, ny, nx) stack."""
+    """
+    Parameters
+    ----------
+    raw_shape: Tuple[int, int, int]
+        The raw (nz, ny, nx) shape.
+    px: float
+        Lateral pixel size in um.
+    dz: float
+        Scan step in um.
+    angle: float
+        Light-sheet angle to the coverslip in degrees.
+
+    Returns
+    -------
+    shape: Tuple[int, int, int]
+        The (Z, Y, X) shape of the deskewed stack.
+    """
     nz, ny, nx = raw_shape
     _, _, _, out_nz, out_nx = geometry(nz, ny, px, dz, angle)
     return out_nz, nx, out_nx
@@ -81,7 +102,7 @@ def deskew(
     columns: Optional[Tuple[int, int]] = None,
 ) -> np.ndarray:
     """
-    raw (nz, ny, nx) -> deskewed (out_nz, nx, out_nx), uint16.
+    Deskew a raw Lattice Lightsheet 7 stack onto the grid ZEN uses.
 
     Parameters
     ----------
@@ -99,11 +120,27 @@ def deskew(
         Threads to run planes on (planes are independent). Default: the CPUs
         available to the process.
     planes: Optional[Sequence[int]]
-        Output planes to compute; the others stay zero.
-        Default: all of them.
+        Output planes to compute; the others stay zero. Default: all of them.
     columns: Optional[Tuple[int, int]]
         Output X range [start, stop) to compute; the result is that wide.
         Default: all of them.
+
+    Returns
+    -------
+    deskewed: np.ndarray
+        The uint16 deskewed stack, (out_nz, nx, out_nx) for a raw (nz, ny, nx).
+
+    Notes
+    -----
+    For ``dz`` um scan steps, ``px`` um pixels and a sheet at ``angle`` to the
+    coverslip, a raw sample (z_r, y_r, x_r) lands at::
+
+        Y_d = x_r
+        Z_d = (ny - y_r) * sin(angle)
+        X_d = W - (dz/px) * z_r - cos(angle) * y_r,  W = nz*dz/px + ny*cos(angle)
+
+    Only z_r is fractional, so the resampling is a one-dimensional linear
+    interpolation along the scan axis; y_r and x_r are hit exactly.
     """
     nz, ny, nx = raw.shape
     a, b, s, out_nz, out_nx = geometry(nz, ny, px, dz, angle)

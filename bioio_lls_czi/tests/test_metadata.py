@@ -105,14 +105,14 @@ def test_parse_source_reads_channels_and_detection_objective() -> None:
 
 def test_unknown_zen_words_map_to_other() -> None:
     assert (
-        M._enum(ome.Channel, "acquisition_mode", "LatticeLightsheet")
+        M._enum(ome.Channel_AcquisitionMode, "LatticeLightsheet")
         is ome.Channel_AcquisitionMode.OTHER
     )
     assert (
-        M._enum(ome.Channel, "acquisition_mode", "WideField")
+        M._enum(ome.Channel_AcquisitionMode, "WideField")
         is ome.Channel_AcquisitionMode.WIDE_FIELD
     )
-    assert M._enum(ome.Channel, "acquisition_mode", None) is None
+    assert M._enum(ome.Channel_AcquisitionMode, None) is None
     assert M._color("#FF00FF00") == ome.Color("#00FF00")
 
 

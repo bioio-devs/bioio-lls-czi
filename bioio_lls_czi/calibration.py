@@ -1,30 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 
-"""
-Measure an acquisition's stitching calibration from its own data.
-
-Two numbers change between acquisition protocols and cannot be read from the
-metadata: the step between slabs in deskewed planes (the metadata's nominal step
-was 1.5% off on 3500008842) and each channel's per-slab intensity ramp. Ported
-from LLS-Deskew-Stitch calibrate.py: both are measured on a few timepoints spread
-over the run and decided with fixed rules, so no one has to look.
-
-  offset   per junction, image correlation of the overlap on every channel of every
-           sample timepoint. An estimate counts if its correlation peak stands out
-           (contrast >= 0.03) and is not at the edge of the search window. A
-           junction with >= 3 such estimates takes their median; otherwise the
-           median over all junctions; with fewer than 3 in total, the nominal step
-           from the slab depths.
-  shading  per channel, the stitcher's overlap ratio at those offsets, from
-           junctions where >= 3% of the overlap has signal. Applied when >= 3
-           junctions qualify and they agree (robust spread <= 0.03); otherwise 1.0,
-           i.e. no correction rather than a wrong one.
-
-Only the deskewed planes each measurement needs are computed, so a calibration
-costs a small fraction of deskewing the sample timepoints in full.
-"""
-
 import json
 import logging
 import time
@@ -44,11 +20,23 @@ from .reader import Reader
 
 log = logging.getLogger(__name__)
 
-MIN_CONTRAST = 0.03  # offset: correlation peak above its surroundings
-MIN_ESTIMATES = 3  # offset: per junction, and in total
-MIN_SIGNAL = 0.03  # shading: fraction of the overlap above background
-MIN_JUNCTIONS = 3  # shading: junction ratios needed per channel
-MAX_SPREAD = 0.03  # shading: robust spread (1.4826 x MAD) of those ratios
+# Offset: correlation peak above its surroundings
+MIN_CONTRAST = 0.03
+# Offset: estimates needed per junction, and in total
+MIN_ESTIMATES = 3
+# Shading: fraction of the overlap above background
+MIN_SIGNAL = 0.03
+# Shading: junction ratios needed per channel
+MIN_JUNCTIONS = 3
+# Shading: robust spread (1.4826 x MAD) of those ratios
+MAX_SPREAD = 0.03
+# Offset: plane pairs compared per candidate step, planes searched below the
+# nominal step, columns trimmed off each side of the overlap, planes read around
+# those compared
+PLANE_PAIRS = 8
+SEARCH_BELOW = 20
+MARGIN = 32
+PAD = 6
 
 PlaneReader = Callable[[Sequence[int]], np.ndarray]
 
@@ -56,6 +44,7 @@ PlaneReader = Callable[[Sequence[int]], np.ndarray]
 
 
 def _bin2(v: np.ndarray) -> np.ndarray:
+    """Average a (planes, Y, X) stack in 2 x 2 blocks of Y and X."""
     h, w = v.shape[1] // 2 * 2, v.shape[2] // 2 * 2
     v = v[:, :h, :w]
     return 0.25 * (
@@ -64,6 +53,7 @@ def _bin2(v: np.ndarray) -> np.ndarray:
 
 
 def _valid_cols(v: np.ndarray) -> List[Tuple[int, int]]:
+    """The [start, stop) columns holding data in each plane, (0, 0) if none."""
     out = []
     for p in v:
         idx = np.where((p != 0).mean(axis=0) > 0.5)[0]
@@ -71,15 +61,15 @@ def _valid_cols(v: np.ndarray) -> List[Tuple[int, int]]:
     return out
 
 
-def _dog(
-    v: np.ndarray,
-    s1: Tuple[float, float, float] = (1.0, 1.5, 1.5),
-    s2: Tuple[float, float, float] = (3.0, 5.0, 5.0),
-) -> np.ndarray:
-    return ndi.gaussian_filter(v, s1) - ndi.gaussian_filter(v, s2)
+def _dog(v: np.ndarray) -> np.ndarray:
+    """Difference-of-Gaussians band-pass of a (planes, Y, X) stack."""
+    return ndi.gaussian_filter(v, (1.0, 1.5, 1.5)) - ndi.gaussian_filter(
+        v, (3.0, 5.0, 5.0)
+    )
 
 
 def _ncc(a: np.ndarray, b: np.ndarray) -> float:
+    """Normalised cross-correlation of two equally shaped arrays; 0 if flat."""
     a = a - a.mean()
     b = b - b.mean()
     d = np.sqrt((a * a).sum() * (b * b).sum())
@@ -87,6 +77,7 @@ def _ncc(a: np.ndarray, b: np.ndarray) -> float:
 
 
 def _phasecorr(a: np.ndarray, b: np.ndarray, maxshift: int = 12) -> Tuple[int, int]:
+    """The (dy, dx) shift of ``b`` onto ``a`` by phase correlation, <= ``maxshift``."""
     A = np.fft.rfft2(a)
     B = np.fft.rfft2(b)
     R = A * np.conj(B)
@@ -103,63 +94,70 @@ def estimate_offset(
     planes_b: PlaneReader,
     nz: int,
     nominal: float,
-    K: int = 8,
-    below: int = 20,
-    margin: int = 32,
-    pad: int = 6,
 ) -> Dict[str, Any]:
     """
-    Step between two consecutive deskewed slabs, in planes: plane j of B shows what
-    plane j + s of A shows. Searched from ``below`` planes under the nominal step up
-    to where K plane pairs still overlap. ``planes_a(zs)`` returns the deskewed
-    planes ``zs`` of the lower slab as a (len(zs), Y, X) stack, ``planes_b`` those
-    of the upper one.
+    Estimate the step between two consecutive deskewed slabs, in planes.
+
+    Plane j of B shows what plane j + s of A shows; s is searched from
+    ``SEARCH_BELOW`` planes under the nominal step up to where ``PLANE_PAIRS``
+    plane pairs still overlap.
+
+    Parameters
+    ----------
+    planes_a: PlaneReader
+        Returns the deskewed planes ``zs`` of the lower slab as a (len(zs), Y, X)
+        stack.
+    planes_b: PlaneReader
+        The same for the upper slab.
+    nz: int
+        Planes in a deskewed slab.
+    nominal: float
+        The nominal step in planes, from the slab depths.
+
+    Returns
+    -------
+    estimate: Dict[str, Any]
+        The best step ``s`` (and ``s_sub`` to a fraction of a plane), its
+        correlation ``ncc`` and ``contrast``, the XY shift ``dy`` and ``dx``,
+        whether it sits at the ``edge`` of the search, and the range ``searched``.
     """
-    smin, smax = int(round(nominal)) - below, nz - 1 - K
-    zb = np.arange(1, 1 + K + pad)
-    za = np.arange(max(1, smin + 1 - pad), nz)
+    smin, smax = int(round(nominal)) - SEARCH_BELOW, nz - 1 - PLANE_PAIRS
+    za = np.arange(max(1, smin + 1 - PAD), nz)
     A = _bin2(planes_a(za).astype(np.float32))
-    B = _bin2(planes_b(zb).astype(np.float32))
+    B = _bin2(planes_b(np.arange(1, 1 + PLANE_PAIRS + PAD)).astype(np.float32))
     vA, vB = _valid_cols(A), _valid_cols(B)
     Af, Bf = _dog(A), _dog(B)
 
-    def window(ia_: int, ib_: int) -> Tuple[int, int]:
-        x0 = max(vA[ia_][0], vB[ib_][0]) + margin
-        x1 = min(vA[ia_][1], vB[ib_][1]) - margin
-        return x0, x1
+    def overlap(j: int, s: int) -> Optional[Tuple[int, int, int]]:
+        """A's plane index and the shared columns of B's plane j and A's j + s."""
+        ia = j + s - int(za[0])
+        if not 0 <= ia < len(za):
+            return None
+        x0 = max(vA[ia][0], vB[j - 1][0]) + MARGIN
+        x1 = min(vA[ia][1], vB[j - 1][1]) - MARGIN
+        return (ia, x0, x1) if x1 - x0 >= 200 else None
 
     def score(s: int, dy: int = 0, dx: int = 0) -> float:
         sc = []
-        for j in range(1, K + 1):
-            wa = np.where(za == j + s)[0]
-            wb = np.where(zb == j)[0]
-            if not (wa.size and wb.size):
-                continue
-            a_, b_ = int(wa[0]), int(wb[0])
-            x0, x1 = window(a_, b_)
-            if x1 - x0 < 200:
-                continue
-            a = Af[a_][:, x0:x1]
-            b = Bf[b_][:, x0:x1]
-            if dy or dx:
-                b = np.roll(np.roll(b, dy, 0), dx, 1)
-            sc.append(_ncc(a, b))
+        for j in range(1, PLANE_PAIRS + 1):
+            found = overlap(j, s)
+            if found:
+                ia, x0, x1 = found
+                b = np.roll(np.roll(Bf[j - 1][:, x0:x1], dy, 0), dx, 1)
+                sc.append(_ncc(Af[ia][:, x0:x1], b))
         return float(np.mean(sc)) if sc else -1.0
 
     ss = list(range(smin, smax + 1))
     vals = np.array([score(s) for s in ss])
     k = int(np.argmax(vals))
     # one global XY shift at the best step, then rescore
-    wa = np.where(za == 1 + ss[k])[0]
-    wb = np.where(zb == 1)[0]
     dy = dx = 0
-    if wa.size and wb.size:
-        x0, x1 = window(int(wa[0]), int(wb[0]))
-        if x1 - x0 >= 200:
-            dy, dx = _phasecorr(Af[int(wa[0])][:, x0:x1], Bf[int(wb[0])][:, x0:x1])
-    if dy or dx:
-        vals = np.array([score(s, dy, dx) for s in ss])
-        k = int(np.argmax(vals))
+    found = overlap(1, ss[k])
+    if found:
+        ia, x0, x1 = found
+        dy, dx = _phasecorr(Af[ia][:, x0:x1], Bf[0][:, x0:x1])
+    vals = np.array([score(s, dy, dx) for s in ss])
+    k = int(np.argmax(vals))
     sub = float(ss[k])
     if 0 < k < len(ss) - 1:
         y0, y1, y2 = vals[k - 1], vals[k], vals[k + 1]
@@ -183,14 +181,30 @@ def estimate_offset(
 def measure_shading(
     planes: Callable[[int, Sequence[int]], np.ndarray],
     plan: stitch.Plan,
-    thr: float = 30.0,
-    smooth: int = 5,
 ) -> List[Dict[str, Any]]:
     """
-    Per junction, the ratio r such that slab k+1 reads r x slab k over their shared
-    planes. ``planes(k, zs)`` returns deskewed planes ``zs`` of slab k. Pixels are
-    selected on the mean of the two slabs, not on one of them, so the ratio is not
-    attenuated by regression to the mean at this SNR.
+    Measure the brightness ratio between consecutive slabs over their shared planes.
+
+    Parameters
+    ----------
+    planes: Callable[[int, Sequence[int]], np.ndarray]
+        Returns deskewed planes ``zs`` of slab k.
+    plan: stitch.Plan
+        Where each slab sits on the stitched Z axis.
+
+    Returns
+    -------
+    info: List[Dict[str, Any]]
+        Per junction, the ratio r such that slab k+1 reads r x slab k, and the
+        fraction ``frac`` of the overlap with signal; ``ratio`` is None without
+        enough signal.
+
+    Notes
+    -----
+    Planes are smoothed with a 5 x 5 box. Pixels count when the mean of the two
+    slabs is over 30 above the camera offset; they are selected on that mean, not
+    on one slab, so the ratio is not attenuated by regression to the mean at this
+    SNR.
     """
     info: List[Dict[str, Any]] = []
     for k in range(len(plan.slabs) - 1):
@@ -202,17 +216,16 @@ def measure_shading(
         jb = ja - plan.offsets[k]
         keep = (jb >= B.lo) & (jb <= B.hi)
         ja, jb = ja[keep], jb[keep]
-        if not len(ja):
-            continue
-        a = ndi.uniform_filter(planes(k, ja).astype(np.float32), (1, smooth, smooth))
-        b = ndi.uniform_filter(
-            planes(k + 1, jb).astype(np.float32), (1, smooth, smooth)
+        a, b = (
+            ndi.uniform_filter(planes(i, zs).astype(np.float32), (1, 5, 5))[
+                :, :, plan.x0 : plan.x1
+            ]
+            - stitch.CAMERA_OFFSET
+            for i, zs in ((k, ja), (k + 1, jb))
         )
-        a = a[:, :, plan.x0 : plan.x1] - stitch.CAMERA_OFFSET
-        b = b[:, :, plan.x0 : plan.x1] - stitch.CAMERA_OFFSET
-        m = 0.5 * (a + b) > thr
+        m = 0.5 * (a + b) > 30.0
         if m.sum() < 5000:
-            info.append(dict(junction=k, ratio=None, frac=None, reason="no signal"))
+            info.append(dict(junction=k, ratio=None, frac=None))
             continue
         r = float(b[m].sum() / a[m].sum())
         info.append(dict(junction=k, ratio=round(r, 5), frac=round(float(m.mean()), 4)))
@@ -222,6 +235,28 @@ def measure_shading(
 def decide_offsets(
     est: List[Dict[str, Any]], nominal: Sequence[float]
 ) -> Tuple[List[int], List[str]]:
+    """
+    Decide each junction's offset from the estimates.
+
+    Parameters
+    ----------
+    est: List[Dict[str, Any]]
+        The ``estimate_offset`` results, each with its ``junction``.
+    nominal: Sequence[float]
+        The nominal step of each junction in planes.
+
+    Returns
+    -------
+    decision: Tuple[List[int], List[str]]
+        The offset of each junction and the reason for each.
+
+    Notes
+    -----
+    An estimate counts if its correlation peak stands out (contrast >= 0.03) and is
+    not at the edge of the search window. A junction with >= 3 such estimates takes
+    their median; otherwise the median over all junctions; with fewer than 3 in
+    total, the nominal step.
+    """
     ok = [e for e in est if e["contrast"] >= MIN_CONTRAST and not e["edge"]]
     pooled = [e["s_sub"] for e in ok]
     offsets, why = [], []
@@ -249,6 +284,26 @@ def decide_offsets(
 
 
 def decide_shading(ratios: List[Dict[str, Any]]) -> Tuple[float, str]:
+    """
+    Decide a channel's brightness ratio from its junction ratios.
+
+    Parameters
+    ----------
+    ratios: List[Dict[str, Any]]
+        The ``measure_shading`` results of the channel, each with ``ratio``
+        and ``frac``.
+
+    Returns
+    -------
+    decision: Tuple[float, str]
+        The ratio and the reason for it.
+
+    Notes
+    -----
+    The median ratio is applied when >= 3 junctions have signal in >= 3% of their
+    overlap and they agree (robust spread <= 0.03); otherwise 1.0, i.e. no
+    correction rather than a wrong one.
+    """
     good = [r["ratio"] for r in ratios if r["ratio"] and (r["frac"] or 0) >= MIN_SIGNAL]
     if len(good) < MIN_JUNCTIONS:
         fr = [r["frac"] for r in ratios if r["frac"] is not None]
@@ -271,35 +326,38 @@ def decide_shading(ratios: List[Dict[str, Any]]) -> Tuple[float, str]:
     )
 
 
-def sample(tps: Sequence[int], n: int) -> List[int]:
-    """n timepoints spread evenly over the run, first and last included."""
-    if len(tps) <= n:
-        return list(tps)
-    idx = np.unique(np.round(np.linspace(0, len(tps) - 1, n)).astype(int))
-    return [tps[i] for i in idx]
-
-
-class _DeskewedPlanes:
+def _planes_reader(
+    paths: Sequence[str], channel: int, deskew: Dict[str, Any]
+) -> Callable[[int, Sequence[int]], np.ndarray]:
     """
-    Deskewed planes of one timepoint's slabs, one channel, computed on demand from
-    the raw slabs (read once each) with ``deskew(planes=...)``.
+    Read the deskewed planes of one timepoint's slabs for one channel.
+
+    Parameters
+    ----------
+    paths: Sequence[str]
+        The timepoint's slab CZIs, in slab order. Each is read once.
+    channel: int
+        The channel to read.
+    deskew: Dict[str, Any]
+        Keyword arguments for ``deskew.deskew``.
+
+    Returns
+    -------
+    planes: Callable[[int, Sequence[int]], np.ndarray]
+        Returns the deskewed planes ``zs`` of slab ``k`` as a (len(zs), Y, X) stack.
     """
+    raw: Dict[int, np.ndarray] = {}
 
-    def __init__(self, paths: Sequence[str], channel: int, deskew: Dict[str, Any]):
-        self._paths = list(paths)
-        self._channel = channel
-        self._deskew = dict(deskew, workers=None)
-        self._raw: Dict[int, np.ndarray] = {}
-
-    def __call__(self, k: int, zs: Sequence[int]) -> np.ndarray:
-        if k not in self._raw:
-            self._raw[k] = (
-                CziReader(self._paths[k])
-                .get_image_dask_data("ZYX", C=self._channel)
-                .compute()
+    def planes(k: int, zs: Sequence[int]) -> np.ndarray:
+        if k not in raw:
+            raw[k] = (
+                CziReader(paths[k]).get_image_dask_data("ZYX", C=channel).compute()
             )
-        out = deskew_module.deskew(self._raw[k], planes=zs, **self._deskew)
-        return out[np.asarray(zs, dtype=int)]
+        return deskew_module.deskew(raw[k], planes=zs, **deskew)[
+            np.asarray(zs, dtype=int)
+        ]
+
+    return planes
 
 
 def calibrate(
@@ -311,13 +369,39 @@ def calibrate(
     fs_kwargs: Dict[str, Any] = {},
 ) -> Dict[str, Any]:
     """
-    Measure the slab offsets and per-channel shading of the acquisition in folder
-    ``image`` on ``samples`` timepoints spread over the run.
+    Measure the slab offsets and per-channel shading of an acquisition.
 
-    Returns the calibration record and, when ``output`` is given, writes it there
-    as JSON. Pass the record (or the file) to ``Reader(..., calibration=...)`` to
-    stitch. ``deskew_rows`` and ``angle`` are the reader's deskew
-    settings; use the same ones when stitching.
+    Parameters
+    ----------
+    image: types.PathLike
+        Path to the folder holding the raw slab CZIs.
+    samples: int
+        Timepoints, spread over the run, to measure on. Default: 6
+    deskew_rows: str
+        The reader's ``deskew_rows``; use the same when stitching. Default: "zen"
+    angle: float
+        The reader's ``angle``; use the same when stitching. Default: 30
+    output: Optional[types.PathLike]
+        If given, the record is also written there as JSON. Default: None
+    fs_kwargs: Dict[str, Any]
+        Any specific keyword arguments to pass to the fsspec-created filesystem.
+        Default: {}
+
+    Returns
+    -------
+    record: Dict[str, Any]
+        The calibration record. Pass it, or the file, to
+        ``Reader(..., calibration=...)`` to stitch.
+
+    Notes
+    -----
+    Two numbers change between acquisition protocols and cannot be read from the
+    metadata: the step between slabs in deskewed planes (the nominal step can be
+    1.5% off) and each channel's per-slab intensity ramp. Both are measured on a
+    few timepoints and decided with fixed rules (see ``decide_offsets`` and
+    ``decide_shading``), so no one has to look. Only the deskewed planes each
+    measurement needs are computed, so a calibration costs a small fraction of
+    deskewing the sample timepoints in full.
     """
     t0 = time.time()
     reader = Reader(
@@ -331,11 +415,14 @@ def calibrate(
     files = reader._files  # the file index; reader.files would read every header
     channels = list(range(reader.dims.C))
     tps = sorted(files["timepoint"].unique().tolist())
-    chosen = sample(tps, samples)
+    chosen = tps
+    if len(tps) > samples:
+        # spread evenly over the run, first and last included
+        spread = np.round(np.linspace(0, len(tps) - 1, samples)).astype(int)
+        chosen = [tps[i] for i in np.unique(spread)]
     px = reader.physical_pixel_sizes.X
     ums = files.loc[files["T"] == 0, "slab_um"].tolist()
     nominal = [(ums[k + 1] - ums[k]) / px for k in range(len(ums) - 1)]
-    nz = reader.dims.Z
 
     def slab_paths(tp: int) -> List[str]:
         return files.loc[files["timepoint"] == tp].sort_values("M")["path"].tolist()
@@ -343,10 +430,13 @@ def calibrate(
     est: List[Dict[str, Any]] = []
     for tp in chosen:
         for ch in channels:
-            planes = _DeskewedPlanes(slab_paths(tp), ch, reader._deskew)
+            planes = _planes_reader(slab_paths(tp), ch, reader._deskew)
             for j in range(len(ums) - 1):
                 e = estimate_offset(
-                    partial(planes, j), partial(planes, j + 1), nz, nominal[j]
+                    partial(planes, j),
+                    partial(planes, j + 1),
+                    reader.dims.Z,
+                    nominal[j],
                 )
                 est.append(dict(tp=tp, junction=j, ch=ch, **e))
                 log.info("tp%s junction %d ch%d: %s", tp, j, ch, e)
@@ -364,16 +454,8 @@ def calibrate(
     per: Dict[int, List[Dict[str, Any]]] = {ch: [] for ch in channels}
     for tp in chosen:
         for ch in channels:
-            planes = _DeskewedPlanes(slab_paths(tp), ch, reader._deskew)
-            for jj in measure_shading(planes, plan):
-                per[ch].append(
-                    dict(
-                        tp=tp,
-                        junction=jj["junction"],
-                        ratio=jj["ratio"],
-                        frac=jj["frac"],
-                    )
-                )
+            planes = _planes_reader(slab_paths(tp), ch, reader._deskew)
+            per[ch] += [dict(tp=tp, **jj) for jj in measure_shading(planes, plan)]
     shading, sh_why = {}, {}
     for ch in channels:
         shading[ch], sh_why[ch] = decide_shading(per[ch])

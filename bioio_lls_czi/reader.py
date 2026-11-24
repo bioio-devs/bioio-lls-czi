@@ -9,7 +9,6 @@ import re
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
-from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union, cast
 
@@ -28,6 +27,7 @@ from dask import delayed
 from fsspec.spec import AbstractFileSystem
 from ome_types import OME
 
+from . import __version__
 from . import deskew as deskew_module
 from . import metadata as metadata_module
 from . import stitch as stitch_module
@@ -35,11 +35,6 @@ from . import stitch as stitch_module
 ###############################################################################
 
 log = logging.getLogger(__name__)
-
-try:
-    __version__ = version("bioio-lls-czi")
-except PackageNotFoundError:
-    __version__ = "uninstalled"
 
 ###############################################################################
 
@@ -63,12 +58,28 @@ def _read_slab_channel(
     path: str, channel: int, deskew: Optional[Dict[str, Any]]
 ) -> np.ndarray:
     """
-    Read one (Z, Y, X) channel of a raw slab file in whole through bioio-czi and,
-    when ``deskew`` holds the keyword arguments for ``deskew.deskew``, deskew it.
+    Read one channel of a raw slab file, optionally deskewed.
 
-    A raw CZI stores one compressed plane per (Z, C), so any read of a slab decodes
-    whole planes; bioio-czi's dask path reads the whole slab-channel in one
-    libCZI call, which is several times faster than plane by plane.
+    Parameters
+    ----------
+    path: str
+        Path to the slab CZI.
+    channel: int
+        The channel to read.
+    deskew: Optional[Dict[str, Any]]
+        Keyword arguments for ``deskew.deskew``. If None, the raw (skewed) stack
+        is returned.
+
+    Returns
+    -------
+    data: np.ndarray
+        The (Z, Y, X) slab-channel.
+
+    Notes
+    -----
+    A raw CZI stores one compressed plane per (Z, C), so any read of a slab
+    decodes whole planes. The whole slab-channel is read in one libCZI call
+    through bioio-czi, which is several times faster than plane by plane.
     """
     raw = CziReader(path).get_image_dask_data("ZYX", C=channel).compute()
     if deskew is None:
@@ -84,9 +95,34 @@ def _stitch_block(
     shading_ratio: float,
     rounding: str,
 ) -> np.ndarray:
-    """One stitched (Z, Y, X) timepoint-channel from its raw slab files."""
-    # Reading a slab is mostly waiting on storage, so all are read at once; the
-    # deskews stay on this thread, one slab at a time
+    """
+    Stitch one timepoint-channel from its raw slab files.
+
+    Parameters
+    ----------
+    paths: List[str]
+        The timepoint's slab CZIs, in slab order.
+    channel: int
+        The channel to stitch.
+    deskew: Dict[str, Any]
+        Keyword arguments for ``deskew.deskew``.
+    plan: stitch.Plan
+        Where each slab sits on the stitched Z axis, and the crop.
+    shading_ratio: float
+        The channel's brightness ratio between consecutive slabs.
+    rounding: str
+        How blended values become uint16, "trunc" or "rint".
+
+    Returns
+    -------
+    data: np.ndarray
+        The stitched (Z, Y, X) timepoint-channel.
+
+    Notes
+    -----
+    Reading a slab is mostly waiting on storage, so all are read at once. The
+    deskews stay on this thread, one slab at a time.
+    """
     with ThreadPoolExecutor(len(paths)) as pool:
         raws: List[Any] = [
             pool.submit(_read_slab_channel, path, channel, None) for path in paths
@@ -102,9 +138,21 @@ def _stitch_block(
 
 def _discover(fs: AbstractFileSystem, path: str) -> pd.DataFrame:
     """
-    One row per raw slab file under ``path``: T and M array indices, the timepoint
-    label and nominal slab depth from the file name, and the file path. Only the
-    timepoints with the usual number of slabs are kept.
+    List the raw slab files in a folder.
+
+    Parameters
+    ----------
+    fs: AbstractFileSystem
+        The filesystem holding the folder.
+    path: str
+        Path to the folder of raw slab CZIs.
+
+    Returns
+    -------
+    files: pd.DataFrame
+        One row per slab file with ``T`` and ``M`` array indices, the
+        ``timepoint`` and nominal ``slab_um`` from the file name, and ``path``.
+        Only timepoints with the usual number of slabs are kept.
     """
     rows = []
     for file_path in fs.ls(path, detail=False):
@@ -202,6 +250,7 @@ class Reader(BaseReader):
 
     @staticmethod
     def _is_supported_image(fs: AbstractFileSystem, path: str, **kwargs: Any) -> bool:
+        """Whether ``path`` is a folder holding at least one raw slab CZI."""
         try:
             if not fs.isdir(path):
                 return False
@@ -250,26 +299,15 @@ class Reader(BaseReader):
             )
 
         # Geometry from the first timepoint's slabs (headers only, no pixels)
-        first_slabs = [
-            CziReader(p) for p in self._files.loc[self._files["T"] == 0, "path"]
-        ]
-        slab_dims = first_slabs[0].dims
-        for slab in first_slabs[1:]:
-            if slab.dims.shape != slab_dims.shape:
-                raise exceptions.UnsupportedFileFormatError(
-                    self.__class__.__name__,
-                    self._path,
-                    msg_extra=f"Slab shapes differ within a timepoint: "
-                    f"{slab_dims.shape} vs {slab.dims.shape}",
-                )
-
+        first_slab = CziReader(self._files["path"].iloc[0])
+        slab_dims = first_slab.dims
         raw_shape = (slab_dims.Z, slab_dims.Y, slab_dims.X)
         self._raw_shape = raw_shape
-        raw_px_sizes = first_slabs[0].physical_pixel_sizes
+        raw_px_sizes = first_slab.physical_pixel_sizes
         self._n_channels = slab_dims.C if "C" in slab_dims.order else 1
-        self._dtype = first_slabs[0].dtype
-        self._channel_names = first_slabs[0].channel_names
-        self._metadata = first_slabs[0].metadata
+        self._dtype = first_slab.dtype
+        self._channel_names = first_slab.channel_names
+        self._metadata = first_slab.metadata
 
         self._deskew: Optional[Dict[str, Any]] = None
         if deskew:
@@ -318,6 +356,12 @@ class Reader(BaseReader):
 
     @property
     def scenes(self) -> Tuple[str, ...]:
+        """
+        Returns
+        -------
+        scenes: Tuple[str, ...]
+            A tuple of valid scene ids in the file. An acquisition is one scene.
+        """
         if self._scenes is None:
             self._scenes = ("Image:0",)
         return self._scenes
@@ -325,11 +369,17 @@ class Reader(BaseReader):
     @property
     def files(self) -> pd.DataFrame:
         """
-        One row per raw slab file: ``T`` and ``M`` array indices, ``timepoint`` and
-        ``slab_um`` from the file name, ``path``, and from the file's header
-        ``acquisition_time`` (UTC) and the stage and focus-drive positions
-        ``stage_x``, ``stage_y``, ``stage_z`` in um. The headers are read on the
-        first access and cached.
+        Returns
+        -------
+        files: pd.DataFrame
+            One row per raw slab file with ``T`` and ``M`` array indices,
+            ``timepoint`` and ``slab_um`` from the file name, ``path``, and from the
+            file's header ``acquisition_time`` (UTC) and the stage and focus-drive
+            positions ``stage_x``, ``stage_y``, ``stage_z`` in um.
+
+        Notes
+        -----
+        The headers are read on the first access and cached.
         """
         headers = self._read_headers()
         files = self._files.copy()
@@ -343,6 +393,7 @@ class Reader(BaseReader):
         return files
 
     def _read_headers(self) -> Dict[str, metadata_module.Header]:
+        """The header of every slab file by path, read once and cached."""
         if self._headers is None:
             self._headers = metadata_module.read_headers(
                 self._fs, self._files["path"].tolist()
@@ -350,7 +401,19 @@ class Reader(BaseReader):
         return self._headers
 
     def file_metadata(self, T: int, M: int) -> ET.Element:
-        """The full native XML of the slab file at ``T``, ``M``, read on demand."""
+        """
+        Parameters
+        ----------
+        T: int
+            The timepoint index.
+        M: int
+            The slab (mosaic tile) index.
+
+        Returns
+        -------
+        xml: ET.Element
+            The full native XML of that slab file, read on demand.
+        """
         path = self._slab_path(T, M)
         if path not in self._file_xml:
             self._file_xml[path] = ET.fromstring(
@@ -360,6 +423,7 @@ class Reader(BaseReader):
 
     @property
     def _timing(self) -> metadata_module.Timing:
+        """Acquisition start and timepoint intervals, from the first slabs."""
         headers = self._read_headers()
         first = self._files[self._files["M"] == 0]
         return metadata_module.build_timing(
@@ -383,11 +447,6 @@ class Reader(BaseReader):
             return None
         return times[max(times)] - times[min(times)]
 
-    @property
-    def _stitching(self) -> bool:
-        """Whether the selected mode stitches: only deskewed slabs are stitched."""
-        return self._deskew is not None
-
     def _processing(self) -> Dict[str, str]:
         """How the returned pixels were made, for the OME annotation and the zarr."""
         out = {"Reader": f"bioio-lls-czi {__version__}", "SourceFolder": self._path}
@@ -397,8 +456,6 @@ class Reader(BaseReader):
         out["Deskew"] = "linear interpolation along the scan onto ZEN's isotropic grid"
         out["Deskew.Rows"] = self._deskew_rows
         out["Deskew.AngleDeg"] = f"{self._deskew['angle']:g} (assumed; not in the CZI)"
-        if not self._stitching:
-            return out
         plan = self.plan
         out["Stitch.Offsets"] = ",".join(str(o) for o in plan.offsets)
         out["Stitch.OffsetSource"] = (
@@ -418,14 +475,6 @@ class Reader(BaseReader):
         out["Stitch.Rounding"] = self._rounding
         return out
 
-    def _slab_first_planes(self) -> List[Optional[int]]:
-        """The stitched output plane where each slab starts (None when unstitched)."""
-        n_slabs = int(self._files["M"].max()) + 1
-        if not self._stitching:
-            return [None] * n_slabs
-        plan = self.plan
-        return [plan.z0[k] + plan.slabs[k].lo - plan.zmin for k in range(n_slabs)]
-
     @property
     def ome_metadata(self) -> OME:
         """
@@ -443,7 +492,6 @@ class Reader(BaseReader):
             exposure = [c.exposure_ms for c in source.channels]
             names = self._channel_names or [f"C{c}" for c in range(self.dims.C)]
             n_slabs = int(self._files["M"].max()) + 1
-            firsts = self._slab_first_planes()
 
             def planes_for(slabs: List[int], the_z: List[int]) -> List[Any]:
                 out = []
@@ -461,7 +509,7 @@ class Reader(BaseReader):
                         )
                 return out
 
-            if self._stitching:
+            if self._deskew is not None:
                 plan = self.plan
                 shape = (self.dims.T, self.dims.C, plan.nz, plan.ny, plan.x1 - plan.x0)
                 images = [
@@ -471,7 +519,10 @@ class Reader(BaseReader):
                         shape,
                         planes_for(
                             list(range(n_slabs)),
-                            [int(f) for f in firsts if f is not None],
+                            [
+                                plan.z0[k] + plan.slabs[k].lo - plan.zmin
+                                for k in range(n_slabs)
+                            ],
                         ),
                     )
                 ]
@@ -487,7 +538,8 @@ class Reader(BaseReader):
                     for k in range(n_slabs)
                 ]
             annotation = self._processing()
-            for k, v in timing.stats().items():
+            stats = timing.stats()
+            for k, v in stats.items():
                 annotation[
                     f"MeasuredInterval{k.capitalize()}"
                     + ("" if k == "n" else "Seconds")
@@ -505,7 +557,6 @@ class Reader(BaseReader):
                     row.path
                 )
             px = self._px_sizes
-            stats = timing.stats()
             self._ome = metadata_module.build_ome(
                 images,
                 source,
@@ -518,17 +569,6 @@ class Reader(BaseReader):
             )
         return self._ome
 
-    def _slab_record(
-        self, header: metadata_module.Header, path: str, first_plane: Optional[int]
-    ) -> Dict[str, Any]:
-        return dict(
-            file=os.path.basename(path),
-            first_plane=first_plane,
-            acquired=header.time.isoformat() if header.time else None,
-            delta_t_s=self._timing.since(header.time),
-            stage_x_y_focus_um=[header.stage_x, header.stage_y, header.focus],
-        )
-
     @property
     def zarr_attributes(self) -> Dict[str, Any]:
         """
@@ -539,22 +579,35 @@ class Reader(BaseReader):
         """
         headers = self._read_headers()
         timing = self._timing
-        firsts = self._slab_first_planes()
+        plan = self.plan if self._deskew is not None else None
         per_timepoint = []
         for t, group in self._files.groupby("T"):
             group = group.sort_values("M")
             tp = int(group["timepoint"].iloc[0])
             first_time = headers[group["path"].iloc[0]].time
+            slabs = []
+            for row in group.itertuples():
+                h = headers[row.path]
+                slabs.append(
+                    dict(
+                        file=os.path.basename(row.path),
+                        first_plane=(
+                            plan.z0[row.M] + plan.slabs[row.M].lo - plan.zmin
+                            if plan
+                            else None
+                        ),
+                        acquired=h.time.isoformat() if h.time else None,
+                        delta_t_s=timing.since(h.time),
+                        stage_x_y_focus_um=[h.stage_x, h.stage_y, h.focus],
+                    )
+                )
             per_timepoint.append(
                 dict(
                     index=int(t),
                     timepoint=tp,
                     acquired=first_time.isoformat() if first_time else None,
                     delta_t_s=timing.since(first_time),
-                    slabs=[
-                        self._slab_record(headers[row.path], row.path, firsts[row.M])
-                        for row in group.itertuples()
-                    ],
+                    slabs=slabs,
                 )
             )
         return {
@@ -572,8 +625,16 @@ class Reader(BaseReader):
 
     @property
     def standard_metadata(self) -> StandardMetadata:
+        """
+        Returns
+        -------
+        standard_metadata: StandardMetadata
+            Sizes and pixel sizes of the image the selected mode returns, plus the
+            imaging datetime, timelapse interval, total duration and the first
+            slab's stage position.
+        """
         metadata = super().standard_metadata
-        if self._stitching:
+        if self._deskew is not None:
             plan = self.plan
             metadata.dimensions_present = "TCZYX"
             metadata.image_size_z = plan.nz
@@ -589,11 +650,19 @@ class Reader(BaseReader):
         return metadata
 
     def _slab_path(self, t: int, m: int) -> str:
+        """Path of the slab file at timepoint ``t``, slab ``m``."""
         files = self._files
         return str(files.loc[(files["T"] == t) & (files["M"] == m), "path"].iloc[0])
 
     @property
     def dims(self) -> Dimensions:
+        """
+        Returns
+        -------
+        dims: Dimensions
+            ``T C M Z Y X`` for the raw or deskewed image; with ``M`` merged by
+            stitching (``reconstruct_mosaic``), ``T C Z Y X``.
+        """
         if self._dims is None:
             n_t = int(self._files["T"].max()) + 1
             n_m = int(self._files["M"].max()) + 1
@@ -605,26 +674,38 @@ class Reader(BaseReader):
 
     @property
     def dtype(self) -> np.dtype:
+        """
+        Returns
+        -------
+        dtype: np.dtype
+            The pixel data type of the slabs.
+        """
         return self._dtype
 
     @property
     def physical_pixel_sizes(self) -> types.PhysicalPixelSizes:
+        """
+        Returns
+        -------
+        sizes: PhysicalPixelSizes
+            Physical pixel sizes for Z, Y and X. Z is the scan step unless deskewed.
+        """
         return self._px_sizes
 
-    def _coords(self) -> Dict[str, Any]:
+    def _coords(self, spatial_shape: Tuple[int, int, int]) -> Dict[str, Any]:
+        """Channel names and spatial coordinates for a (Z, Y, X) ``spatial_shape``."""
         coords: Dict[str, Any] = {}
         if self._channel_names is not None:
             coords[DimensionNames.Channel] = self._channel_names
-        for dim, scale in self._px_sizes._asdict().items():
+        for (dim, scale), size in zip(self._px_sizes._asdict().items(), spatial_shape):
             if scale is not None:
-                coords[dim] = Reader._generate_coord_array(
-                    0, getattr(self.dims, dim), scale
-                )
+                coords[dim] = Reader._generate_coord_array(0, size, scale)
         return coords
 
     def _read_delayed(self) -> xr.DataArray:
+        """The raw or deskewed image as a lazily loaded ``xr.DataArray``."""
         n_t, n_c, n_m = self.dims.shape[:3]
-        # One chunk per slab-channel, the smallest unit a raw CZI can be read in
+        # One chunk per slab-channel: the smallest unit a raw CZI can be read in
         data = da.stack(
             [
                 da.stack(
@@ -650,11 +731,12 @@ class Reader(BaseReader):
         return xr.DataArray(
             data,
             dims=list(DIMS),
-            coords=self._coords(),
+            coords=self._coords(self._slab_shape),
             attrs={constants.METADATA_UNPROCESSED: self._metadata},
         )
 
     def _read_immediate(self) -> xr.DataArray:
+        """The raw or deskewed image loaded into memory."""
         delayed_array = self._read_delayed()
         return delayed_array.copy(data=delayed_array.data.compute())
 
@@ -716,11 +798,13 @@ class Reader(BaseReader):
         return [(0, 0)] * self.dims.M
 
     def _shading_ratio(self, channel: int) -> float:
+        """The calibration's brightness ratio for ``channel``; 1.0 for no correction."""
         if not self._shading or self._calibration is None:
             return 1.0
         return self._calibration.shading.get(channel, 1.0)
 
     def _get_stitched_dask_mosaic(self) -> xr.DataArray:
+        """The stitched image as a lazy ``xr.DataArray``."""
         plan = self.plan
         assert self._deskew is not None
         n_t, n_c = self.dims.T, self.dims.C
@@ -749,20 +833,15 @@ class Reader(BaseReader):
                 for t in range(n_t)
             ]
         )
-        dims = [d for d in DIMS if d != DimensionNames.MosaicTile]
-        coords: Dict[str, Any] = {}
-        if self._channel_names is not None:
-            coords[DimensionNames.Channel] = self._channel_names
-        for dim, size in zip(dims[2:], shape):
-            coords[dim] = Reader._generate_coord_array(0, size, self._px_sizes.X)
         return xr.DataArray(
             data,
-            dims=dims,
-            coords=coords,
+            dims=[d for d in DIMS if d != DimensionNames.MosaicTile],
+            coords=self._coords(shape),
             attrs={constants.METADATA_UNPROCESSED: self._metadata},
         )
 
     def _get_stitched_mosaic(self) -> xr.DataArray:
+        """The stitched image loaded into memory."""
         delayed_array = self._get_stitched_dask_mosaic()
         return delayed_array.copy(data=delayed_array.data.compute())
 
@@ -789,21 +868,15 @@ class Reader(BaseReader):
             kept_lengths.append(len(idxs))
 
         plane_specs = tuple(specs[dim] for dim in DIMS[3:])
-        out: Optional[np.ndarray] = None
+        # Shaped from the specs, so a dim that selects nothing (T=slice(0, 0))
+        # needs no slab read
+        spatial_shape = np.broadcast_to(np.empty((), self._dtype), self._slab_shape)[
+            plane_specs
+        ].shape
+        out = np.empty(tuple(kept_lengths) + spatial_shape, dtype=self._dtype)
         for combo in itertools.product(*enumerated):
             out_pos = tuple(p for p, _ in combo if p is not None)
             t, c, m = (i for _, i in combo)
-            block = _read_slab_channel(self._slab_path(t, m), c, self._deskew)
-            block = block[plane_specs]
-            if out is None:
-                out = np.empty(tuple(kept_lengths) + block.shape, dtype=block.dtype)
-            out[out_pos] = block
-
-        if out is None:
-            # A dim selected nothing, e.g. T=slice(0, 0); shape the empty result
-            # without allocating a slab
-            spatial_shape = np.broadcast_to(
-                np.empty((), self._dtype), self._slab_shape
-            )[plane_specs].shape
-            out = np.empty(tuple(kept_lengths) + spatial_shape, dtype=self._dtype)
+            slab = _read_slab_channel(self._slab_path(t, m), c, self._deskew)
+            out[out_pos] = slab[plane_specs]
         return out
