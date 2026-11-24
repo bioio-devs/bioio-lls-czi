@@ -1,5 +1,3 @@
-# -*- coding: utf-8 -*-
-
 """Top-level package for bioio_lls_czi."""
 
 from importlib.metadata import PackageNotFoundError, version

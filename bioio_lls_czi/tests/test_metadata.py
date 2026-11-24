@@ -1,6 +1,3 @@
-#!/usr/bin/env python
-# -*- coding: utf-8 -*-
-
 import pathlib
 from datetime import datetime, timezone
 from xml.etree import ElementTree as ET
