@@ -12,19 +12,6 @@ PX = 0.14499219272808386
 DZ = 0.3
 
 
-def opencl_available() -> bool:
-    try:
-        D.deskew(np.full((4, 4, 4), 100, np.uint16), 1.0, 1.0, backend="opencl")
-        return True
-    except Exception:
-        return False
-
-
-needs_opencl = pytest.mark.skipif(
-    not opencl_available(), reason="no OpenCL device able to build the kernel"
-)
-
-
 @pytest.mark.parametrize(
     "raw_shape, expected",
     [
@@ -101,28 +88,3 @@ def test_columns_match_the_full_deskew() -> None:
     full = D.deskew(raw, 1.0, 1.0, rows=D.ROWS["all"], workers=1)
     part = D.deskew(raw, 1.0, 1.0, rows=D.ROWS["all"], workers=1, columns=(4, 21))
     np.testing.assert_array_equal(part, full[..., 4:21])
-
-
-def test_unknown_backend() -> None:
-    with pytest.raises(ValueError):
-        D.deskew(np.zeros((4, 4, 4), np.uint16), 1.0, 1.0, backend="cuda")
-
-
-@needs_opencl
-@pytest.mark.parametrize("rows", ["zen", "all"])
-def test_opencl_matches_numpy(rows: str) -> None:
-    rng = np.random.default_rng(2)
-    raw = rng.integers(90, 4000, (30, 24, 10)).astype(np.uint16)
-    raw[3, 5, 2] = 0  # a no-data sample exercises the mask path
-
-    cpu = D.deskew(raw, PX, DZ, rows=D.ROWS[rows], backend="numpy")
-    gpu = D.deskew(raw, PX, DZ, rows=D.ROWS[rows], backend="opencl")
-    gpu_columns = D.deskew(
-        raw, PX, DZ, rows=D.ROWS[rows], backend="opencl", columns=(5, 40)
-    )
-    np.testing.assert_array_equal(gpu_columns, gpu[..., 5:40])
-
-    diff = np.abs(cpu.astype(int) - gpu.astype(int))
-    # Exact .5 ties may round differently; everything else is bit-identical
-    assert diff.max() <= 1
-    assert (diff != 0).mean() < 1e-3

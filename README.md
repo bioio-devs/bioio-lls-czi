@@ -20,8 +20,7 @@ scan step.
 With `deskew=True` each slab is deskewed onto ZEN's isotropic grid (linear
 interpolation along the scan; `deskew_rows="zen"` reproduces ZEN, `"all"` also uses
 the raw rows ZEN skips, which only averages noise down). The light-sheet `angle`
-(default 30°) is not in the CZI metadata. `backend="opencl"` runs the same arithmetic
-on a GPU with fp64 support; install with `pip install bioio-lls-czi[gpu]`.
+(default 30°) is not in the CZI metadata.
 
 With `deskew=True`, `BioImage`'s `reconstruct_mosaic` (on by default) stitches each timepoint's slabs into one continuous Z stack, `T C Z Y X`:
 slabs are placed at the measured offsets, each slab's brightness ramp is flattened

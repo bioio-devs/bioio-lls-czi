@@ -186,8 +186,6 @@ def test_deskew_mode_pixels(
 def test_bad_deskew_kwargs(raw_folder: pathlib.Path) -> None:
     with pytest.raises(ValueError):
         Reader(raw_folder, deskew=True, deskew_rows="some")
-    with pytest.raises(ValueError):
-        Reader(raw_folder, deskew=True, backend="cuda")
 
 
 def _calibration(offsets: list) -> dict:
