@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union, cast
+from urllib.parse import urlparse
 
 import dask.array as da
 import numpy as np
@@ -169,6 +170,20 @@ def _discover(fs: AbstractFileSystem, path: str) -> pd.DataFrame:
     return files
 
 
+def _to_listable_url(
+    image: Any, fs_kwargs: Dict[str, Any]
+) -> Tuple[Any, Dict[str, Any]]:
+    image, fs_kwargs = io_utils.s3_https_to_s3(image, fs_kwargs)
+    if isinstance(image, str) and urlparse(image).scheme in ("http", "https"):
+        raise exceptions.UnsupportedFileFormatError(
+            "Reader",
+            image,
+            msg_extra="A directory can't be listed over HTTP(S). Use an S3 URL.",
+        )
+
+    return image, fs_kwargs
+
+
 class Reader(BaseReader):
     """
     Read a folder of raw Zeiss Lattice Lightsheet 7 (LLS7) slab CZIs as one image.
@@ -221,6 +236,16 @@ class Reader(BaseReader):
     _fs: "AbstractFileSystem"
     _path: str
 
+    @classmethod
+    def is_supported_image(
+        cls,
+        image: types.ImageLike,
+        fs_kwargs: Dict[str, Any] = {},
+        **kwargs: Any,
+    ) -> bool:
+        image, fs_kwargs = _to_listable_url(image, fs_kwargs)
+        return super().is_supported_image(image, fs_kwargs, **kwargs)
+
     @staticmethod
     def _is_supported_image(fs: AbstractFileSystem, path: str, **kwargs: Any) -> bool:
         """Whether ``path`` is a folder holding at least one raw slab CZI."""
@@ -254,8 +279,7 @@ class Reader(BaseReader):
                 f"got {deskew_rows!r}"
             )
 
-        # Folders can't be listed over HTTP, so read S3 HTTPS URLs through s3://
-        image, fs_kwargs = io_utils.s3_https_to_s3(image, fs_kwargs)
+        image, fs_kwargs = _to_listable_url(image, fs_kwargs)
         self._fs, self._path = io_utils.pathlike_to_fs(
             image, enforce_exists=True, fs_kwargs=fs_kwargs
         )

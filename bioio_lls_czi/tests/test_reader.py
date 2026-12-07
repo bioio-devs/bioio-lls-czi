@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 from bioio import BioImage
 from bioio_base import exceptions
+from bioio_base import reader as base_reader
 from bioio_czi import Reader as CziReader
 
 from bioio_lls_czi import Reader
@@ -150,6 +151,33 @@ def test_s3_https_url_is_read_as_s3(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert seen["image"] == "s3://some-bucket/some/key"
     assert seen["fs_kwargs"] == {"anon": True}
+
+
+def test_is_supported_image_reads_s3_https_url_as_s3(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen = {}
+
+    def fake_pathlike_to_fs(image: Any, **kwargs: Any) -> Any:
+        seen["image"] = image
+        seen["fs_kwargs"] = kwargs["fs_kwargs"]
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(base_reader, "pathlike_to_fs", fake_pathlike_to_fs)
+
+    with pytest.raises(RuntimeError, match="stop"):
+        Reader.is_supported_image("https://s3.us-west-2.amazonaws.com/b/some/key")
+
+    assert seen["image"] == "s3://b/some/key"
+    assert seen["fs_kwargs"] == {"anon": True}
+
+
+@pytest.mark.parametrize("url", ["https://example.com/some/folder", "http://host/x"])
+def test_non_s3_http_url_is_unsupported(url: str) -> None:
+    with pytest.raises(exceptions.UnsupportedFileFormatError):
+        Reader(url)
+    with pytest.raises(exceptions.UnsupportedFileFormatError):
+        Reader.is_supported_image(url)
 
 
 def test_bioimage_detects_folder(raw_folder: pathlib.Path) -> None:
