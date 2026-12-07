@@ -44,13 +44,13 @@ passed in.
 from bioio import BioImage
 import bioio_lls_czi
 
-img = BioImage("path/to/acquisition/", reader=bioio_lls_czi.Reader)
-img.dims                                 # T C M Z Y X
+img = BioImage("path/to/acquisition/", reader=bioio_lls_czi.Reader, deskew=False)
+img.dims                                 # T C M Z Y X, the slabs as recorded
 img.get_image_dask_data("ZYX", T=0, C=1, M=2)
 ```
 
 ### Deskewing
-With `deskew=True` each slab is deskewed onto ZEN's isotropic grid (linear
+`deskew=True` is the default. Each slab is deskewed onto ZEN's isotropic grid (linear
 interpolation along the scan). `deskew_rows="zen"` reproduces ZEN; `"all"` also uses
 the raw rows ZEN skips, which only averages noise down. The light-sheet `angle`
 (default 30°) is not in the CZI metadata.
@@ -62,7 +62,7 @@ img.physical_pixel_sizes                 # isotropic, dims T C M Z Y X
 ```
 
 ### Stitching
-With `deskew=True`, `BioImage`'s `reconstruct_mosaic` (on by default) stitches each
+With the default `deskew=True`, `BioImage`'s `reconstruct_mosaic` (on by default) stitches each
 timepoint's slabs into one continuous Z stack, `T C Z Y X`. Slabs are placed at the
 measured offsets, each slab's brightness ramp is flattened (`shading=True`), the
 overlaps are feather-blended and the stack is cropped to the columns covered at every

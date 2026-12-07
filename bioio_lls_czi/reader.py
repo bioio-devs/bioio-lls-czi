@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union, cast
 from urllib.parse import urlparse
 
 import dask.array as da
+import fsspec
 import numpy as np
 import pandas as pd
 import xarray as xr
@@ -197,8 +198,8 @@ class Reader(BaseReader):
     image: types.PathLike
         Path to the folder holding the raw slab CZIs.
     deskew: bool
-        Deskew each slab onto ZEN's isotropic grid. Default: False, the pixels
-        exactly as recorded (skewed, Z = scan step).
+        Deskew each slab onto ZEN's isotropic grid. False gives the pixels exactly
+        as recorded (skewed, Z = scan step). Default: True
     deskew_rows: str
         Raw rows blended into each deskewed plane: "zen" reads every other raw row
         as ZEN does; "all" uses every row with a 0.25/0.5/0.25 filter, which only
@@ -261,7 +262,7 @@ class Reader(BaseReader):
     def __init__(
         self,
         image: types.PathLike,
-        deskew: bool = False,
+        deskew: bool = True,
         deskew_rows: str = "zen",
         angle: float = deskew_module.ANGLE,
         calibration: Optional[Union[types.PathLike, Dict[str, Any]]] = None,
@@ -279,6 +280,7 @@ class Reader(BaseReader):
                 f"got {deskew_rows!r}"
             )
 
+        https_folder = image
         image, fs_kwargs = _to_listable_url(image, fs_kwargs)
         self._fs, self._path = io_utils.pathlike_to_fs(
             image, enforce_exists=True, fs_kwargs=fs_kwargs
@@ -296,6 +298,15 @@ class Reader(BaseReader):
             raise exceptions.UnsupportedFileFormatError(
                 self.__class__.__name__, self._path
             )
+
+        # The folder is listed over s3://, but bioio-czi reads slabs only from
+        # local paths and HTTP(S) URLs
+        if image != https_folder:
+            self._files["path"] = [
+                f"{https_folder.rstrip('/')}/{os.path.basename(p)}"
+                for p in self._files["path"]
+            ]
+            self._fs = fsspec.filesystem("https")
 
         # Geometry from the first timepoint's slabs (headers only, no pixels)
         first_slab = CziReader(self._files["path"].iloc[0])

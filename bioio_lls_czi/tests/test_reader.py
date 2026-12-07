@@ -3,6 +3,7 @@ import pathlib
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Tuple
 
+import fsspec
 import numpy as np
 import pytest
 from bioio import BioImage
@@ -27,7 +28,7 @@ from .conftest import (
 
 
 def test_dims_and_metadata(raw_folder: pathlib.Path) -> None:
-    reader = Reader(raw_folder)
+    reader = Reader(raw_folder, deskew=False)
 
     assert reader.scenes == ("Image:0",)
     assert reader.dims.order == "TCMZYX"
@@ -71,7 +72,7 @@ def test_files_table_skips_incomplete_timepoints(
 def test_pixels_match_bioio_czi(
     raw_folder: pathlib.Path, slab_paths: Dict[Tuple[int, int], pathlib.Path]
 ) -> None:
-    reader = Reader(raw_folder)
+    reader = Reader(raw_folder, deskew=False)
     for (t, m), path in slab_paths.items():
         for c in range(N_CHANNELS):
             expected = CziReader(path).get_image_dask_data("ZYX", C=c).compute()
@@ -84,7 +85,7 @@ def test_pixels_match_bioio_czi(
 def test_indexed_read_selections(
     raw_folder: pathlib.Path, slab_paths: Dict[Tuple[int, int], pathlib.Path]
 ) -> None:
-    reader = Reader(raw_folder)
+    reader = Reader(raw_folder, deskew=False)
     full = reader.dask_data.compute()
 
     np.testing.assert_array_equal(
@@ -153,6 +154,29 @@ def test_s3_https_url_is_read_as_s3(monkeypatch: pytest.MonkeyPatch) -> None:
     assert seen["fs_kwargs"] == {"anon": True}
 
 
+def test_s3_https_folder_reads_slabs_over_https(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fs = fsspec.filesystem("memory")
+    for slab, um in enumerate(SLAB_UMS):
+        fs.touch(f"/lls/sample_TP100{slab}_{um:.3f}um.czi")
+    monkeypatch.setattr(
+        lls_reader.io_utils, "pathlike_to_fs", lambda *args, **kwargs: (fs, "/lls")
+    )
+
+    def stop(path: str) -> None:
+        raise RuntimeError(path)
+
+    monkeypatch.setattr(lls_reader, "CziReader", stop)
+
+    with pytest.raises(RuntimeError) as first_slab:
+        Reader("https://s3.us-west-2.amazonaws.com/some-bucket/lls/")
+
+    assert str(first_slab.value) == (
+        "https://s3.us-west-2.amazonaws.com/some-bucket/lls/sample_TP1000_0.000um.czi"
+    )
+
+
 def test_is_supported_image_reads_s3_https_url_as_s3(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -181,7 +205,7 @@ def test_non_s3_http_url_is_unsupported(url: str) -> None:
 
 
 def test_bioimage_detects_folder(raw_folder: pathlib.Path) -> None:
-    img = BioImage(raw_folder)
+    img = BioImage(raw_folder, deskew=False)
 
     assert isinstance(img.reader, Reader)
     # No stitching in raw mode, so BioImage falls back to the unstitched tiles in
@@ -315,13 +339,15 @@ def test_mosaic_tile_positions(raw_folder: pathlib.Path) -> None:
 
 def test_stitching_requires_deskew(raw_folder: pathlib.Path) -> None:
     with pytest.raises(NotImplementedError):
-        Reader(raw_folder, calibration=_calibration(_stitch_offsets())).plan
+        Reader(
+            raw_folder, deskew=False, calibration=_calibration(_stitch_offsets())
+        ).plan
     with pytest.raises(ValueError, match="offsets"):
         Reader(raw_folder, deskew=True, calibration=_calibration([1]))
     with pytest.raises(ValueError):
         Reader(raw_folder, rounding="floor")
     # Raw mode plus reconstruct_mosaic falls back to the unstitched tiles in bioio
-    assert BioImage(raw_folder).dims.order == "MTCZYX"
+    assert BioImage(raw_folder, deskew=False).dims.order == "MTCZYX"
 
 
 def test_timepoint_intervals_divide_by_index_gap(
@@ -330,7 +356,7 @@ def test_timepoint_intervals_divide_by_index_gap(
     t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
     times = {100: t0, 101: t0 + timedelta(seconds=10), 103: t0 + timedelta(seconds=30)}
     monkeypatch.setattr(Reader, "_times", property(lambda self: times))
-    reader = Reader(raw_folder)
+    reader = Reader(raw_folder, deskew=False)
 
     assert reader._intervals == [10.0, 10.0]
     assert reader.time_interval == timedelta(seconds=10)
@@ -346,7 +372,7 @@ def test_timepoint_intervals_divide_by_index_gap(
 
 
 def test_metadata_surfaces_unstitched(raw_folder: pathlib.Path) -> None:
-    reader = Reader(raw_folder)
+    reader = Reader(raw_folder, deskew=False)
 
     assert reader.file_metadata(T=1, M=2).tag == "ImageDocument"
     assert reader.time_interval is None and reader.total_time_duration is None
