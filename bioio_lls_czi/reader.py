@@ -254,6 +254,8 @@ class Reader(BaseReader):
                 f"got {deskew_rows!r}"
             )
 
+        # Folders can't be listed over HTTP, so read S3 HTTPS URLs through s3://
+        image, fs_kwargs = io_utils.s3_https_to_s3(image, fs_kwargs)
         self._fs, self._path = io_utils.pathlike_to_fs(
             image, enforce_exists=True, fs_kwargs=fs_kwargs
         )

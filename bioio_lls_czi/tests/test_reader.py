@@ -135,6 +135,23 @@ def test_unsupported_inputs(raw_folder: pathlib.Path, tmp_path: pathlib.Path) ->
         Reader(tmp_path / "missing")
 
 
+def test_s3_https_url_is_read_as_s3(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = {}
+
+    def fake_pathlike_to_fs(image: Any, **kwargs: Any) -> Any:
+        seen["image"] = image
+        seen["fs_kwargs"] = kwargs["fs_kwargs"]
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(lls_reader.io_utils, "pathlike_to_fs", fake_pathlike_to_fs)
+
+    with pytest.raises(RuntimeError, match="stop"):
+        Reader("https://s3.us-west-2.amazonaws.com/some-bucket/some/key")
+
+    assert seen["image"] == "s3://some-bucket/some/key"
+    assert seen["fs_kwargs"] == {"anon": True}
+
+
 def test_bioimage_detects_folder(raw_folder: pathlib.Path) -> None:
     img = BioImage(raw_folder)
 
