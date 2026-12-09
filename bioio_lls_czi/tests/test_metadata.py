@@ -135,3 +135,28 @@ def test_read_czi_xml_from_a_file(raw_folder: pathlib.Path) -> None:
     assert root.tag == "ImageDocument"
     names = [c.get("Name") for c in root.iter("Channel") if c.get("Name")]
     assert names[: len(CHANNEL_NAMES)] == list(CHANNEL_NAMES)
+
+
+def test_build_ome_round_trips() -> None:
+    src = M.parse_source(ET.fromstring(HEADER_XML))
+    planes = [M.plane(5, 0, 24.0, M.parse_header(ET.fromstring(HEADER_XML)), 12.4)]
+    doc = M.build_ome(
+        [("Image:0", "stitched", (1, 1, 10, 4, 6), planes)],
+        src,
+        ["EGFP"],
+        "uint16",  # type: ignore[arg-type]
+        (0.145, 0.145, 0.145),
+        309.5,
+        planes[0].delta_t and datetime(2026, 6, 29, tzinfo=timezone.utc),
+        {"Deskew.Rows": "zen"},
+    )
+    again = ome.OME.from_xml(doc.to_xml())
+    px = again.images[0].pixels
+    assert (px.size_t, px.size_c, px.size_z, px.size_y, px.size_x) == (1, 1, 10, 4, 6)
+    assert px.time_increment == 309.5
+    assert px.channels[0].acquisition_mode is ome.Channel_AcquisitionMode.OTHER
+    assert px.planes[0].position_z == -705.998 and px.planes[0].delta_t == 24.0
+    assert again.instruments[0].objectives[0].lens_na == 1.0
+    assert (
+        again.structured_annotations.map_annotations[0].value.ms[0].k == "Deskew.Rows"
+    )
