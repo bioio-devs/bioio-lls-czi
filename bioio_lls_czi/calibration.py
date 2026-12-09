@@ -359,6 +359,7 @@ def calibrate(
     samples: int = 6,
     deskew_rows: str = "zen",
     angle: float = deskew_module.ANGLE,
+    backend: str = "numpy",
     output: Optional[types.PathLike] = None,
     fs_kwargs: Dict[str, Any] = {},
 ) -> Dict[str, Any]:
@@ -375,6 +376,8 @@ def calibrate(
         The reader's ``deskew_rows``; use the same when stitching. Default: "zen"
     angle: float
         The reader's ``angle``; use the same when stitching. Default: 30
+    backend: str
+        The reader's ``backend``. Default: "numpy"
     output: Optional[types.PathLike]
         If given, the record is also written there as JSON. Default: None
     fs_kwargs: Dict[str, Any]
@@ -393,6 +396,7 @@ def calibrate(
         deskew=True,
         deskew_rows=deskew_rows,
         angle=angle,
+        backend=backend,
         fs_kwargs=fs_kwargs,
     )
     assert reader._deskew is not None
