@@ -9,3 +9,7 @@ except PackageNotFoundError:
 
 __author__ = "bioio-devs"
 __email__ = "brian.whitney@alleninstitute.org"
+
+from .reader import Reader
+
+__all__ = ["Reader"]
