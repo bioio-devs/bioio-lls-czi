@@ -25,6 +25,8 @@ ROWS: Dict[str, RowWeights] = {
     "all": ((-1.0, 0.25), (0.0, 0.5), (1.0, 0.25)),
 }
 
+BACKENDS = ("numpy", "opencl")
+
 ###############################################################################
 
 
@@ -94,6 +96,7 @@ def deskew(
     dz: float,
     angle: float = ANGLE,
     rows: RowWeights = ROWS["zen"],
+    backend: str = "numpy",
     workers: Optional[int] = None,
     planes: Optional[Sequence[int]] = None,
     columns: Optional[Tuple[int, int]] = None,
@@ -113,11 +116,14 @@ def deskew(
         Light-sheet angle to the coverslip in degrees.
     rows: RowWeights
         (raw-row offset, weight) pairs blended into each output plane; see ``ROWS``.
+    backend: str
+        "numpy" runs here over ``workers`` threads (planes are independent);
+        "opencl" runs the same arithmetic on the GPU (``deskew_opencl``).
     workers: Optional[int]
-        Threads to run planes on (planes are independent). Default: the CPUs
-        available to the process.
+        Threads for the numpy backend. Default: the CPUs available to the process.
     planes: Optional[Sequence[int]]
-        Output planes to compute; the others stay zero. Default: all of them.
+        Output planes to compute (numpy backend only); the others stay zero.
+        Default: all of them.
     columns: Optional[Tuple[int, int]]
         Output X range [start, stop) to compute; the result is that wide.
         Default: all of them.
@@ -132,6 +138,15 @@ def deskew(
     W = nz * a + ny * b
     x_lo, x_hi = columns or (0, out_nx)
     out = np.zeros((out_nz, nx, x_hi - x_lo), np.uint16)
+    if backend == "opencl":
+        from . import deskew_opencl
+
+        return deskew_opencl.deskew(
+            raw, (a, b, s, out_nz, out_nx), YOFF, XOFF, rows, out, x_lo
+        )
+    if backend != "numpy":
+        raise ValueError(f"backend must be one of {BACKENDS}, got {backend!r}")
+
     xs = np.arange(x_lo, x_hi) + XOFF
 
     def plane(Zd: int) -> None:
