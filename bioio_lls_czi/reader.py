@@ -1,8 +1,19 @@
 import logging
 import os
 import re
+from typing import Any, Dict, Optional, Tuple
 
+import dask.array as da
+import numpy as np
 import pandas as pd
+import xarray as xr
+from bioio_base import constants, exceptions
+from bioio_base import io as io_utils
+from bioio_base import types
+from bioio_base.dimensions import DimensionNames, Dimensions
+from bioio_base.reader import Reader as BaseReader
+from bioio_czi import Reader as CziReader
+from dask import delayed
 from fsspec.spec import AbstractFileSystem
 
 ###############################################################################
@@ -15,7 +26,36 @@ log = logging.getLogger(__name__)
 # trailing two digits of the TP number identify the slab within the timepoint.
 RAW_RE = re.compile(r"^(?P<prefix>.*)_TP(?P<all>\d+)_(?P<um>[0-9.]+)um\.czi$", re.I)
 
+DIMS = (
+    DimensionNames.Time,
+    DimensionNames.Channel,
+    DimensionNames.MosaicTile,
+    DimensionNames.SpatialZ,
+    DimensionNames.SpatialY,
+    DimensionNames.SpatialX,
+)
+
 ###############################################################################
+
+
+def _read_slab_channel(path: str, channel: int) -> np.ndarray:
+    """
+    Read one channel of a raw slab file.
+
+    Parameters
+    ----------
+    path: str
+        Path to the slab CZI.
+    channel: int
+        The channel to read.
+
+    Returns
+    -------
+    data: np.ndarray
+        The (Z, Y, X) slab-channel.
+    """
+    raw = CziReader(path).get_image_dask_data("ZYX", C=channel).compute()
+    return raw
 
 
 def _discover(fs: AbstractFileSystem, path: str) -> pd.DataFrame:
@@ -63,3 +103,181 @@ def _discover(fs: AbstractFileSystem, path: str) -> pd.DataFrame:
     files.insert(0, "M", files.groupby("timepoint").cumcount())
     files.insert(0, "T", files.groupby("timepoint").ngroup())
     return files
+
+
+class Reader(BaseReader):
+    """
+    Read a folder of raw Zeiss Lattice Lightsheet 7 (LLS7) slab CZIs as one image.
+
+    Each timepoint of an LLS7 acquisition is stored as several raw CZI files, one
+    per depth slab, named ``<prefix>_TP<timepoint><slab>_<depth>um.czi``. The slabs
+    are exposed on the ``M`` (mosaic tile) axis, giving ``T C M Z Y X`` dimensions.
+
+    Parameters
+    ----------
+    image: types.PathLike
+        Path to the folder holding the raw slab CZIs.
+    fs_kwargs: Dict[str, Any]
+        Any specific keyword arguments to pass to the fsspec-created filesystem.
+        Default: {}
+
+    """
+
+    _xarray_dask_data: Optional["xr.DataArray"] = None
+    _xarray_data: Optional["xr.DataArray"] = None
+    _dims: Optional[Dimensions] = None
+    _metadata: Optional[Any] = None
+    _scenes: Optional[Tuple[str, ...]] = None
+    _current_scene_index: int = 0
+    _fs: "AbstractFileSystem"
+    _path: str
+
+    @staticmethod
+    def _is_supported_image(fs: AbstractFileSystem, path: str, **kwargs: Any) -> bool:
+        """Whether ``path`` is a folder holding at least one raw slab CZI."""
+        try:
+            if not fs.isdir(path):
+                return False
+            return any(
+                RAW_RE.match(os.path.basename(p)) for p in fs.ls(path, detail=False)
+            )
+        except Exception:
+            return False
+
+    def __init__(
+        self,
+        image: types.PathLike,
+        fs_kwargs: Dict[str, Any] = {},
+    ):
+        self._fs, self._path = io_utils.pathlike_to_fs(
+            image, enforce_exists=True, fs_kwargs=fs_kwargs
+        )
+        if not self._is_supported_image(self._fs, self._path):
+            raise exceptions.UnsupportedFileFormatError(
+                self.__class__.__name__,
+                self._path,
+                msg_extra="Expected a folder of raw LLS7 slab CZIs named "
+                "<prefix>_TP<timepoint><slab>_<depth>um.czi",
+            )
+
+        self._files = _discover(self._fs, self._path)
+        if self._files.empty:
+            raise exceptions.UnsupportedFileFormatError(
+                self.__class__.__name__, self._path
+            )
+
+        # Geometry from the first timepoint's slabs (headers only, no pixels)
+        first_slab = CziReader(self._files["path"].iloc[0])
+        slab_dims = first_slab.dims
+        raw_shape = (slab_dims.Z, slab_dims.Y, slab_dims.X)
+        raw_px_sizes = first_slab.physical_pixel_sizes
+        self._n_channels = slab_dims.C if "C" in slab_dims.order else 1
+        self._dtype = first_slab.dtype
+        self._channel_names = first_slab.channel_names
+        self._metadata = first_slab.metadata
+
+        self._slab_shape = raw_shape
+        self._px_sizes = raw_px_sizes
+
+    @property
+    def scenes(self) -> Tuple[str, ...]:
+        """
+        Returns
+        -------
+        scenes: Tuple[str, ...]
+            A tuple of valid scene ids in the file. An acquisition is one scene.
+        """
+        if self._scenes is None:
+            self._scenes = ("Image:0",)
+        return self._scenes
+
+    def _slab_path(self, t: int, m: int) -> str:
+        """Path of the slab file at timepoint ``t``, slab ``m``."""
+        files = self._files
+        return str(files.loc[(files["T"] == t) & (files["M"] == m), "path"].iloc[0])
+
+    @property
+    def dims(self) -> Dimensions:
+        """
+        Returns
+        -------
+        dims: Dimensions
+            ``T C M Z Y X`` for the raw or deskewed image; with ``M`` merged by
+            stitching (``reconstruct_mosaic``), ``T C Z Y X``.
+        """
+        if self._dims is None:
+            n_t = int(self._files["T"].max()) + 1
+            n_m = int(self._files["M"].max()) + 1
+            self._dims = Dimensions(
+                dims="".join(DIMS),
+                shape=(n_t, self._n_channels, n_m) + self._slab_shape,
+            )
+        return self._dims
+
+    @property
+    def dtype(self) -> np.dtype:
+        """
+        Returns
+        -------
+        dtype: np.dtype
+            The pixel data type of the slabs.
+        """
+        return self._dtype
+
+    @property
+    def physical_pixel_sizes(self) -> types.PhysicalPixelSizes:
+        """
+        Returns
+        -------
+        sizes: PhysicalPixelSizes
+            Physical pixel sizes for Z, Y and X. Z is the scan step unless deskewed.
+        """
+        return self._px_sizes
+
+    def _coords(self, spatial_shape: Tuple[int, int, int]) -> Dict[str, Any]:
+        """Channel names and spatial coordinates for a (Z, Y, X) ``spatial_shape``."""
+        coords: Dict[str, Any] = {}
+        if self._channel_names is not None:
+            coords[DimensionNames.Channel] = self._channel_names
+        for (dim, scale), size in zip(self._px_sizes._asdict().items(), spatial_shape):
+            if scale is not None:
+                coords[dim] = Reader._generate_coord_array(0, size, scale)
+        return coords
+
+    def _read_delayed(self) -> xr.DataArray:
+        """The raw or deskewed image as a lazily loaded ``xr.DataArray``."""
+        n_t, n_c, n_m = self.dims.shape[:3]
+        # One chunk per slab-channel: the smallest unit a raw CZI can be read in
+        data = da.stack(
+            [
+                da.stack(
+                    [
+                        da.stack(
+                            [
+                                da.from_delayed(
+                                    delayed(_read_slab_channel)(
+                                        self._slab_path(t, m), c
+                                    ),
+                                    shape=self._slab_shape,
+                                    dtype=self._dtype,
+                                )
+                                for m in range(n_m)
+                            ]
+                        )
+                        for c in range(n_c)
+                    ]
+                )
+                for t in range(n_t)
+            ]
+        )
+        return xr.DataArray(
+            data,
+            dims=list(DIMS),
+            coords=self._coords(self._slab_shape),
+            attrs={constants.METADATA_UNPROCESSED: self._metadata},
+        )
+
+    def _read_immediate(self) -> xr.DataArray:
+        """The raw or deskewed image loaded into memory."""
+        delayed_array = self._read_delayed()
+        return delayed_array.copy(data=delayed_array.data.compute())
