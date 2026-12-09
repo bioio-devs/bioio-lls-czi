@@ -1,5 +1,6 @@
 import json
 import pathlib
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Tuple
 
 import numpy as np
@@ -7,7 +8,6 @@ import pytest
 from bioio import BioImage
 from bioio_base import exceptions
 from bioio_czi import Reader as CziReader
-from fsspec.implementations.local import LocalFileSystem
 
 from bioio_lls_czi import Reader
 from bioio_lls_czi import deskew as deskew_module
@@ -41,12 +41,24 @@ def test_dims_and_metadata(raw_folder: pathlib.Path) -> None:
     assert list(reader.xarray_dask_data.coords["C"].values) == list(CHANNEL_NAMES)
 
 
-def test_discover_skips_incomplete_timepoints(
+def test_files_table_skips_incomplete_timepoints(
     raw_folder: pathlib.Path, slab_paths: Dict[Tuple[int, int], pathlib.Path]
 ) -> None:
-    files = lls_reader._discover(LocalFileSystem(), str(raw_folder))
+    files = Reader(raw_folder).files
 
-    assert list(files.columns) == ["T", "M", "timepoint", "slab_um", "path"]
+    assert list(files.columns) == [
+        "T",
+        "M",
+        "timepoint",
+        "slab_um",
+        "path",
+        "acquisition_time",
+        "stage_x",
+        "stage_y",
+        "stage_z",
+    ]
+    # pylibCZIrw writes no acquisition time or hardware setting
+    assert files["acquisition_time"].isna().all()
     assert len(files) == len(slab_paths)
     assert files["timepoint"].tolist() == [tp for tp in TIMEPOINTS for _ in SLAB_UMS]
     assert files["slab_um"].tolist() == list(SLAB_UMS) * len(TIMEPOINTS)
@@ -101,7 +113,7 @@ def test_construction_and_indexed_read_touch_only_needed_slabs(
     monkeypatch.setattr(lls_reader, "_read_slab_channel", counting_read)
 
     reader = Reader(raw_folder)
-    reader.dims, reader.shape, reader.physical_pixel_sizes
+    reader.dims, reader.shape, reader.files, reader.physical_pixel_sizes
     reader.xarray_dask_data
     assert reads == []
 
@@ -172,6 +184,8 @@ def test_deskew_mode_pixels(
 def test_bad_deskew_kwargs(raw_folder: pathlib.Path) -> None:
     with pytest.raises(ValueError):
         Reader(raw_folder, deskew=True, deskew_rows="some")
+    with pytest.raises(ValueError):
+        Reader(raw_folder, deskew=True, backend="cuda")
 
 
 def _calibration(offsets: list) -> dict:
@@ -244,6 +258,7 @@ def test_stitching_without_calibration_uses_nominal_offsets(
         .mosaic_dask_data[0, 0]
         .compute(),
     )
+    assert reader._processing()["Stitch.OffsetSource"].startswith("nominal")
 
 
 def test_mosaic_tile_positions(raw_folder: pathlib.Path) -> None:
@@ -266,3 +281,81 @@ def test_stitching_requires_deskew(raw_folder: pathlib.Path) -> None:
         Reader(raw_folder, rounding="floor")
     # Raw mode plus reconstruct_mosaic falls back to the unstitched tiles in bioio
     assert BioImage(raw_folder, deskew=False).dims.order == "MTCZYX"
+
+
+def test_timepoint_intervals_divide_by_index_gap(
+    raw_folder: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    times = {100: t0, 101: t0 + timedelta(seconds=10), 103: t0 + timedelta(seconds=30)}
+    monkeypatch.setattr(Reader, "_times", property(lambda self: times))
+    reader = Reader(raw_folder, deskew=False)
+
+    assert reader._intervals == [10.0, 10.0]
+    assert reader.time_interval == timedelta(seconds=10)
+    assert reader.total_time_duration == timedelta(seconds=30)
+    assert reader.standard_metadata.imaging_datetime == t0
+    keys = {
+        m.k: m.value
+        for m in reader.ome_metadata.structured_annotations.map_annotations[0].value.ms
+    }
+    assert keys["MeasuredIntervalMeanSeconds"] == "10.0000"
+    assert keys["MeasuredIntervalN"] == "2"
+    assert keys["TimeOrigin"] == t0.isoformat()
+
+
+def test_metadata_surfaces_unstitched(raw_folder: pathlib.Path) -> None:
+    reader = Reader(raw_folder, deskew=False)
+
+    assert reader.file_metadata(T=1, M=2).tag == "ImageDocument"
+    assert reader.time_interval is None and reader.total_time_duration is None
+
+    ome = reader.ome_metadata
+    assert [im.id for im in ome.images] == [f"Image:{k}" for k in range(len(SLAB_UMS))]
+    px = ome.images[0].pixels
+    assert (px.size_t, px.size_c, px.size_z, px.size_y, px.size_x) == reader.shape[
+        :2
+    ] + reader.shape[3:]
+    assert px.physical_size_z == pytest.approx(DZ_UM)
+    assert [c.name for c in px.channels] == list(CHANNEL_NAMES)
+    assert len(px.planes) == len(TIMEPOINTS)
+    keys = {
+        m.k: m.value for m in ome.structured_annotations.map_annotations[0].value.ms
+    }
+    assert keys["Deskew"].startswith("none") and "Stitch.Offsets" not in keys
+    assert keys["Source.TP101.Slab2"].endswith(".czi")
+
+    std = reader.standard_metadata
+    assert std.dimensions_present == "TCMZYX" and std.image_size_z == reader.dims.Z
+    assert std.timelapse_interval is None
+
+
+def test_metadata_surfaces_stitched(raw_folder: pathlib.Path) -> None:
+    reader = Reader(
+        raw_folder, deskew=True, calibration=_calibration(_stitch_offsets())
+    )
+    plan = reader.plan
+
+    ome = reader.ome_metadata
+    assert len(ome.images) == 1
+    px = ome.images[0].pixels
+    assert (px.size_z, px.size_y, px.size_x) == (plan.nz, plan.ny, plan.x1 - plan.x0)
+    assert len(px.planes) == len(TIMEPOINTS) * len(SLAB_UMS)
+    firsts = [plan.z0[k] + plan.slabs[k].lo - plan.zmin for k in range(len(SLAB_UMS))]
+    assert sorted({p.the_z for p in px.planes}) == sorted(set(firsts))
+    keys = {
+        m.k: m.value for m in ome.structured_annotations.map_annotations[0].value.ms
+    }
+    assert keys["Stitch.Offsets"] == ",".join(str(o) for o in plan.offsets)
+    assert keys["Stitch.OffsetSource"] == "calibration"
+    assert keys["Stitch.Rounding"] == "trunc"
+
+    assert keys["Stitch.Shading"] == "C0=1.0000,C1=0.9900"
+
+    std = reader.standard_metadata
+    assert std.dimensions_present == "TCZYX"
+    assert (std.image_size_z, std.image_size_y, std.image_size_x) == (
+        plan.nz,
+        plan.ny,
+        plan.x1 - plan.x0,
+    )

@@ -2,7 +2,9 @@ import pathlib
 from datetime import datetime, timezone
 from xml.etree import ElementTree as ET
 
+import pytest
 from fsspec.implementations.local import LocalFileSystem
+from ome_types import model as ome
 
 from bioio_lls_czi import metadata as M
 
@@ -94,9 +96,67 @@ def test_parse_camera_offset_reads_the_header_or_falls_back() -> None:
     )
 
 
+def test_parse_source_reads_channels_and_detection_objective() -> None:
+    instrument, objective_settings, channels, zen = M.parse_source(
+        ET.fromstring(HEADER_XML)
+    )
+    assert instrument.microscope.model == "Lattice Lightsheet"
+    assert zen["zen_version"] == "3.12.0.00000"
+    assert zen["bits"] == 16
+    assert objective_settings is not None
+    assert instrument.objectives[0].model == "Detection 44.83x"
+    assert instrument.objectives[0].lens_na == 1.0
+    (ch,) = channels
+    assert ch.name == "EGFP"
+    assert zen["exposure_ms"] == [pytest.approx(12.430132352941)]
+    assert zen["acquisition_modes"] == ["LatticeLightsheet"]
+    # both laser lines are listed; the one at the excitation wavelength is the channel's
+    assert ch.light_source_settings.wavelength == 488
+    assert [laser.wavelength for laser in instrument.lasers] == [488]
+    assert instrument.detectors[0].model == "LLS1 (Hamamatsu Camera #1)"
+
+
+def test_unknown_zen_words_map_to_other() -> None:
+    assert (
+        M._enum(ome.Channel_AcquisitionMode, "LatticeLightsheet")
+        is ome.Channel_AcquisitionMode.OTHER
+    )
+    assert (
+        M._enum(ome.Channel_AcquisitionMode, "WideField")
+        is ome.Channel_AcquisitionMode.WIDE_FIELD
+    )
+    assert M._enum(ome.Channel_AcquisitionMode, None) is None
+    assert M._color("#FF00FF00") == ome.Color("#00FF00")
+
+
 def test_read_czi_xml_from_a_file(raw_folder: pathlib.Path) -> None:
     path = sorted(raw_folder.glob("*.czi"))[0]
     root = ET.fromstring(M.read_czi_xml(LocalFileSystem(), str(path)))
     assert root.tag == "ImageDocument"
     names = [c.get("Name") for c in root.iter("Channel") if c.get("Name")]
     assert names[: len(CHANNEL_NAMES)] == list(CHANNEL_NAMES)
+
+
+def test_build_ome_round_trips() -> None:
+    src = M.parse_source(ET.fromstring(HEADER_XML))
+    planes = [M.plane(5, 0, 24.0, M.parse_header(ET.fromstring(HEADER_XML)), 12.4)]
+    doc = M.build_ome(
+        [("Image:0", "stitched", (1, 1, 10, 4, 6), planes)],
+        src,
+        ["EGFP"],
+        "uint16",  # type: ignore[arg-type]
+        (0.145, 0.145, 0.145),
+        309.5,
+        planes[0].delta_t and datetime(2026, 6, 29, tzinfo=timezone.utc),
+        {"Deskew.Rows": "zen"},
+    )
+    again = ome.OME.from_xml(doc.to_xml())
+    px = again.images[0].pixels
+    assert (px.size_t, px.size_c, px.size_z, px.size_y, px.size_x) == (1, 1, 10, 4, 6)
+    assert px.time_increment == 309.5
+    assert px.channels[0].acquisition_mode is ome.Channel_AcquisitionMode.OTHER
+    assert px.planes[0].position_z == -705.998 and px.planes[0].delta_t == 24.0
+    assert again.instruments[0].objectives[0].lens_na == 1.0
+    assert (
+        again.structured_annotations.map_annotations[0].value.ms[0].k == "Deskew.Rows"
+    )
