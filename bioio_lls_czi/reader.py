@@ -18,10 +18,13 @@ from bioio_base import io as io_utils
 from bioio_base import types
 from bioio_base.dimensions import DimensionNames, Dimensions
 from bioio_base.reader import Reader as BaseReader
+from bioio_base.standard_metadata import StandardMetadata
 from bioio_czi import Reader as CziReader
 from dask import delayed
 from fsspec.spec import AbstractFileSystem
+from ome_types import OME
 
+from . import __version__
 from . import deskew as deskew_module
 from . import metadata as metadata_module
 from . import stitch as stitch_module
@@ -322,6 +325,7 @@ class Reader(BaseReader):
         self._deskew_rows = deskew_rows
         self._headers: Optional[Dict[str, metadata_module.Header]] = None
         self._file_xml: Dict[str, ET.Element] = {}
+        self._ome: Optional[OME] = None
 
     @property
     def scenes(self) -> Tuple[str, ...]:
@@ -422,6 +426,151 @@ class Reader(BaseReader):
         if len(times) < 2:
             return None
         return times[max(times)] - times[min(times)]
+
+    def _processing(self) -> Dict[str, str]:
+        """How the returned pixels were made, for the OME annotation and the zarr."""
+        out = {"Reader": f"bioio-lls-czi {__version__}", "SourceFolder": self._path}
+        if self._deskew is None:
+            out["Deskew"] = "none (raw, skewed slabs; Z is the scan step)"
+            return out
+        out["Deskew"] = "linear interpolation along the scan onto ZEN's isotropic grid"
+        out["Deskew.Rows"] = self._deskew_rows
+        out["Deskew.AngleDeg"] = f"{self._deskew['angle']:g} (assumed; not in the CZI)"
+        plan = self.plan
+        out["Stitch.Offsets"] = ",".join(str(o) for o in plan.offsets)
+        out["Stitch.OffsetSource"] = (
+            "nominal (file names; uncalibrated)"
+            if self._calibration is None
+            else "calibration"
+        )
+        out["Stitch.Overlaps"] = ",".join(str(o) for o in plan.overlaps)
+        out["Stitch.CropX"] = f"{plan.x0}-{plan.x1}"
+        out["Stitch.BlankPlanes"] = ";".join(
+            f"{g.lo},{g.nz - 1 - g.hi}" for g in plan.slabs
+        )
+        out["Stitch.Erode"] = str(stitch_module.ERODE)
+        out["Stitch.Shading"] = ",".join(
+            f"C{c}={self._shading_ratio(c):.4f}" for c in range(self.dims.C)
+        )
+        out["Stitch.Rounding"] = self._rounding
+        return out
+
+    @property
+    def ome_metadata(self) -> OME:
+        """
+        One OME document for the image the selected mode returns: stitched, one
+        Image of ``T C Z Y X``; otherwise one Image per slab position. Each Image
+        carries one Plane per (timepoint, slab) with the slab's start time as
+        DeltaT (seconds since the first slab of the acquisition), stage X/Y and the
+        focus drive as PositionZ, plus a MapAnnotation with the processing settings
+        and the source files.
+        """
+        if self._ome is None:
+            headers = self._read_headers()
+            origin = min(self._times.values(), default=None)
+            source = metadata_module.parse_source(cast(ET.Element, self._metadata))
+            zen = source[3]
+            names = self._channel_names or [f"C{c}" for c in range(self.dims.C)]
+            n_slabs = int(self._files["M"].max()) + 1
+
+            def planes_for(slabs: List[int], the_z: List[int]) -> List[Any]:
+                out = []
+                for t in range(self.dims.T):
+                    for k, z in zip(slabs, the_z):
+                        h = headers[self._slab_path(t, k)]
+                        since = None
+                        if h.time and origin:
+                            since = (h.time - origin).total_seconds()
+                        out.append(
+                            metadata_module.plane(
+                                z, t, since, h, (zen["exposure_ms"] or [None])[0]
+                            )
+                        )
+                return out
+
+            if self._deskew is not None:
+                plan = self.plan
+                shape = (self.dims.T, self.dims.C, plan.nz, plan.ny, plan.x1 - plan.x0)
+                images = [
+                    (
+                        "Image:0",
+                        os.path.basename(self._path.rstrip("/\\")) or "stitched",
+                        shape,
+                        planes_for(
+                            list(range(n_slabs)),
+                            [
+                                plan.z0[k] + plan.slabs[k].lo - plan.zmin
+                                for k in range(n_slabs)
+                            ],
+                        ),
+                    )
+                ]
+            else:
+                ums = self._files.loc[self._files["T"] == 0, "slab_um"].tolist()
+                images = [
+                    (
+                        f"Image:{k}",
+                        f"slab {k} ({ums[k]:g} um)",
+                        (self.dims.T, self.dims.C) + self._slab_shape,
+                        planes_for([k], [0]),
+                    )
+                    for k in range(n_slabs)
+                ]
+            annotation = self._processing()
+            intervals = self._intervals
+            mean_interval = float(np.mean(intervals)) if intervals else None
+            if intervals:
+                annotation["MeasuredIntervalMeanSeconds"] = f"{mean_interval:.4f}"
+                annotation["MeasuredIntervalN"] = str(len(intervals))
+            if origin is not None:
+                annotation["TimeOrigin"] = origin.isoformat()
+                annotation["DeltaTReference"] = "seconds since TimeOrigin"
+            if zen["zen_version"]:
+                annotation["ZenVersion"] = zen["zen_version"]
+            for c, mode in enumerate(zen["acquisition_modes"]):
+                if mode:
+                    annotation[f"Channel{c}.ZenAcquisitionMode"] = mode
+            for row in self._files.itertuples():
+                annotation[f"Source.TP{row.timepoint}.Slab{row.M}"] = os.path.basename(
+                    row.path
+                )
+            px = self._px_sizes
+            self._ome = metadata_module.build_ome(
+                images,
+                source,
+                [str(n) for n in names],
+                self._dtype,
+                (px.Z, px.Y, px.X),
+                mean_interval,
+                origin,
+                annotation,
+            )
+        return self._ome
+
+    @property
+    def standard_metadata(self) -> StandardMetadata:
+        """
+        Returns
+        -------
+        standard_metadata: StandardMetadata
+            Sizes and pixel sizes of the image the selected mode returns, plus the
+            imaging datetime, timelapse interval, total duration and the first
+            slab's stage position.
+        """
+        metadata = super().standard_metadata
+        if self._deskew is not None:
+            plan = self.plan
+            metadata.dimensions_present = "TCZYX"
+            metadata.image_size_z = plan.nz
+            metadata.image_size_y = plan.ny
+            metadata.image_size_x = plan.x1 - plan.x0
+        metadata.imaging_datetime = min(self._times.values(), default=None)
+        metadata.timelapse_interval = self.time_interval
+        metadata.total_time_duration = self.total_time_duration
+        first = self._read_headers()[self._slab_path(0, 0)]
+        metadata.stage_position_x = first.stage_x
+        metadata.stage_position_y = first.stage_y
+        return metadata
 
     def _slab_path(self, t: int, m: int) -> str:
         """Path of the slab file at timepoint ``t``, slab ``m``."""
