@@ -1,18 +1,25 @@
+import enum
 import re
 import struct
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Type
 from xml.etree import ElementTree as ET
 
 from fsspec.spec import AbstractFileSystem
+from ome_types import model as ome
 
 ###############################################################################
 
 # Camera baseline in ADU, used when the header has no ConversionFactorOffset
 DEFAULT_CAMERA_OFFSET = 100.0
+
+# What parse_source reads: instrument, objective settings, channels, ZEN-only values
+Source = Tuple[
+    ome.Instrument, Optional[ome.ObjectiveSettings], List[ome.Channel], Dict[str, Any]
+]
 
 # id, allocated size, used size
 _SEGMENT = struct.Struct("<16sqq")
@@ -226,3 +233,176 @@ def read_headers(fs: AbstractFileSystem, paths: Sequence[str]) -> Dict[str, Head
 
     with ThreadPoolExecutor(16) as ex:
         return dict(ex.map(one, paths))
+
+
+def parse_source(root: ET.Element) -> Source:
+    """
+    Parameters
+    ----------
+    root: ET.Element
+        A slab CZI's file-level XML.
+
+    Returns
+    -------
+    source: Source
+        What is the same for every timepoint: the instrument with its detection
+        objective, detectors and lasers, the objective settings, one Channel per
+        ZEN channel, and the ZEN-only values OME has no field for: ``zen_version``,
+        ``bits``, and per channel ``exposure_ms`` and ``acquisition_modes``.
+    """
+    root = _local(root)
+    um = ome.UnitsLength.MICROMETER
+    nm = ome.UnitsLength.NANOMETER
+    instrument = ome.Instrument(id="Instrument:0")
+    microscope = root.find(".//Instrument/Microscopes/Microscope")
+    if microscope is not None and microscope.get("Name"):
+        instrument.microscope = ome.Microscope(model=microscope.get("Name"))
+
+    objective_settings = None
+    nodes = [n for n in root.iterfind(".//Instrument/Objectives/Objective") if len(n)]
+    if nodes:
+        ref = root.find(".//Information/Image/ObjectiveSettings/ObjectiveRef")
+        chosen = next(
+            (n for n in nodes if ref is not None and n.get("Id") == ref.get("Id")),
+            None,
+        )
+        if chosen is None:
+            chosen = max(nodes, key=lambda n: _num(n, "LensNA") or -1.0)
+        immersion = _text(chosen, "Immersion") or _text(chosen, "ImmersionType")
+        instrument.objectives = [
+            ome.Objective(
+                id="Objective:0",
+                model=_text(chosen, "Manufacturer/Model") or chosen.get("Name"),
+                nominal_magnification=_num(chosen, "NominalMagnification"),
+                lens_na=_num(chosen, "LensNA"),
+                immersion=_enum(ome.Objective_Immersion, immersion),
+                working_distance=_num(chosen, "WorkingDistance"),
+                working_distance_unit=um,
+            )
+        ]
+        objective_settings = ome.ObjectiveSettings(
+            id="Objective:0",
+            refractive_index=_num(chosen, "ImmersionRefractiveIndex"),
+            medium=_enum(ome.ObjectiveSettings_Medium, immersion),
+        )
+
+    detector_names = {
+        str(d.get("Id")): str(d.get("Name") or d.get("Id"))
+        for d in root.iterfind(".//Instrument/Detectors/Detector")
+        if d.get("Id")
+    }
+    channels = []
+    exposure_ms = []
+    acquisition_modes = []
+    for i, node in enumerate(
+        root.iterfind(".//Information/Image/Dimensions/Channels/Channel")
+    ):
+        acquisition_mode = _text(node, "AcquisitionMode")
+        ch = ome.Channel(
+            id=f"Channel:0:{i}",
+            name=node.get("Name") or node.get("Id"),
+            samples_per_pixel=1,
+            fluor=_text(node, "Fluor"),
+            acquisition_mode=_enum(ome.Channel_AcquisitionMode, acquisition_mode),
+            contrast_method=_enum(
+                ome.Channel_ContrastMethod, _text(node, "ContrastMethod")
+            ),
+            illumination_type=_enum(
+                ome.Channel_IlluminationType, _text(node, "IlluminationType")
+            ),
+        )
+        excitation = _num(node, "ExcitationWavelength")
+        if excitation is not None:
+            ch.excitation_wavelength = excitation
+            ch.excitation_wavelength_unit = nm
+        emission = _num(node, "EmissionWavelength")
+        if emission is not None:
+            ch.emission_wavelength = emission
+            ch.emission_wavelength_unit = nm
+        color = _color(_text(node, "Color"))
+        if color:
+            ch.color = color
+
+        detector = node.find("DetectorSettings/Detector")
+        if detector is not None and detector.get("Id"):
+            binning = (_text(node, "DetectorSettings/Binning") or "").replace(",", "x")
+            instrument.detectors.append(
+                ome.Detector(
+                    id=f"Detector:{i}",
+                    model=detector_names.get(str(detector.get("Id")))
+                    or detector.get("Id"),
+                )
+            )
+            ch.detector_settings = ome.DetectorSettings(
+                id=f"Detector:{i}",
+                binning=_enum(ome.Binning, binning),
+            )
+
+        # A channel lists every laser line that was on, with identical settings;
+        # the one exciting this channel is the one at its excitation wavelength
+        lasers = node.findall("LightSourcesSettings/LightSourceSettings")
+        laser = next(
+            (ls for ls in lasers if _num(ls, "Wavelength") == excitation),
+            lasers[0] if lasers else None,
+        )
+        laser_nm = _num(laser, "Wavelength")
+        if laser_nm is not None:
+            instrument.lasers.append(
+                ome.Laser(
+                    id=f"LightSource:{i}", wavelength=laser_nm, wavelength_unit=nm
+                )
+            )
+            ch.light_source_settings = ome.LightSourceSettings(
+                id=f"LightSource:{i}", wavelength=laser_nm, wavelength_unit=nm
+            )
+
+        channels.append(ch)
+        # ZEN writes nanoseconds: 10000000 is 10 ms
+        exposure_ns = _num(node, "ExposureTime")
+        exposure_ms.append(exposure_ns / 1e6 if exposure_ns is not None else None)
+        acquisition_modes.append(acquisition_mode)
+
+    bits = _num(root, ".//Information/Image/ComponentBitCount")
+    zen = dict(
+        zen_version=_text(root, ".//Information/Application/Version"),
+        bits=int(bits) if bits else None,
+        exposure_ms=exposure_ms,
+        acquisition_modes=acquisition_modes,
+    )
+    return instrument, objective_settings, channels, zen
+
+
+def _enum(kind: Type[enum.Enum], value: Optional[str]) -> Any:
+    """
+    Map ZEN's word onto an OME enum.
+
+    Parameters
+    ----------
+    kind: Type[enum.Enum]
+        The OME enum the field takes.
+    value: Optional[str]
+        ZEN's word.
+
+    Returns
+    -------
+    member: Any
+        The enum member the field takes, Other when OME's closed vocabulary lacks
+        the word (LatticeLightsheet is no OME AcquisitionMode), or None.
+    """
+    if not value:
+        return None
+    norm = value.lower().replace(" ", "")
+    for member in kind:
+        if str(member.value).lower().replace(" ", "") == norm:
+            return member
+    return getattr(kind, "OTHER", None)
+
+
+def _color(zen: Optional[str]) -> Optional[ome.Color]:
+    """ZEN's #AARRGGBB as an OME color, or None if it does not parse."""
+    v = (zen or "").lstrip("#")
+    v = v[2:] if len(v) == 8 else v  # ZEN leads with alpha; OME's is RGBA
+    try:
+        return ome.Color(f"#{v}") if len(v) == 6 else None
+    except ValueError:
+        return None

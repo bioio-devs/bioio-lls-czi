@@ -2,7 +2,9 @@ import pathlib
 from datetime import datetime, timezone
 from xml.etree import ElementTree as ET
 
+import pytest
 from fsspec.implementations.local import LocalFileSystem
+from ome_types import model as ome
 
 from bioio_lls_czi import metadata as M
 
@@ -92,6 +94,39 @@ def test_parse_camera_offset_reads_the_header_or_falls_back() -> None:
         M.parse_camera_offset(ET.fromstring("<ImageDocument/>"))
         == M.DEFAULT_CAMERA_OFFSET
     )
+
+
+def test_parse_source_reads_channels_and_detection_objective() -> None:
+    instrument, objective_settings, channels, zen = M.parse_source(
+        ET.fromstring(HEADER_XML)
+    )
+    assert instrument.microscope.model == "Lattice Lightsheet"
+    assert zen["zen_version"] == "3.12.0.00000"
+    assert zen["bits"] == 16
+    assert objective_settings is not None
+    assert instrument.objectives[0].model == "Detection 44.83x"
+    assert instrument.objectives[0].lens_na == 1.0
+    (ch,) = channels
+    assert ch.name == "EGFP"
+    assert zen["exposure_ms"] == [pytest.approx(12.430132352941)]
+    assert zen["acquisition_modes"] == ["LatticeLightsheet"]
+    # both laser lines are listed; the one at the excitation wavelength is the channel's
+    assert ch.light_source_settings.wavelength == 488
+    assert [laser.wavelength for laser in instrument.lasers] == [488]
+    assert instrument.detectors[0].model == "LLS1 (Hamamatsu Camera #1)"
+
+
+def test_unknown_zen_words_map_to_other() -> None:
+    assert (
+        M._enum(ome.Channel_AcquisitionMode, "LatticeLightsheet")
+        is ome.Channel_AcquisitionMode.OTHER
+    )
+    assert (
+        M._enum(ome.Channel_AcquisitionMode, "WideField")
+        is ome.Channel_AcquisitionMode.WIDE_FIELD
+    )
+    assert M._enum(ome.Channel_AcquisitionMode, None) is None
+    assert M._color("#FF00FF00") == ome.Color("#00FF00")
 
 
 def test_read_czi_xml_from_a_file(raw_folder: pathlib.Path) -> None:
