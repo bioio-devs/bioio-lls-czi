@@ -1,3 +1,4 @@
+import json
 import pathlib
 from typing import Any, Dict, Tuple
 
@@ -11,6 +12,7 @@ from fsspec.implementations.local import LocalFileSystem
 from bioio_lls_czi import Reader
 from bioio_lls_czi import deskew as deskew_module
 from bioio_lls_czi import reader as lls_reader
+from bioio_lls_czi import stitch as stitch_module
 
 from .conftest import (
     CHANNEL_NAMES,
@@ -170,3 +172,97 @@ def test_deskew_mode_pixels(
 def test_bad_deskew_kwargs(raw_folder: pathlib.Path) -> None:
     with pytest.raises(ValueError):
         Reader(raw_folder, deskew=True, deskew_rows="some")
+
+
+def _calibration(offsets: list) -> dict:
+    return {"offsets": offsets, "shading": {"0": 1.0, "1": 0.99}}
+
+
+def _stitch_offsets() -> list:
+    geometry = stitch_module.probe(
+        SLAB_SHAPE, PX_UM, DZ_UM, deskew_module.ANGLE, deskew_module.ROWS["zen"]
+    )
+    return [geometry.hi - geometry.lo] * (len(SLAB_UMS) - 1)
+
+
+def test_stitched_mosaic_matches_manual_stitch(raw_folder: pathlib.Path) -> None:
+    reader = Reader(
+        raw_folder, deskew=True, calibration=_calibration(_stitch_offsets())
+    )
+    plan = reader.plan
+    mosaic = reader.mosaic_xarray_dask_data
+
+    assert mosaic.dims == ("T", "C", "Z", "Y", "X")
+    assert mosaic.shape == (
+        len(TIMEPOINTS),
+        N_CHANNELS,
+        plan.nz,
+        plan.ny,
+        plan.x1 - plan.x0,
+    )
+    assert mosaic.data.chunksize == (1, 1) + mosaic.shape[2:]
+    assert list(mosaic.coords["C"].values) == list(CHANNEL_NAMES)
+
+    t, c = 1, 1
+    slabs = [reader.get_image_data("ZYX", T=t, C=c, M=m) for m in range(len(SLAB_UMS))]
+    expected = stitch_module.stitch(
+        lambda k: slabs[k][..., plan.x0 : plan.x1], plan, r=0.99
+    )
+    np.testing.assert_array_equal(mosaic.data[t, c].compute(), expected)
+    assert expected.any()
+
+
+def test_stitching_through_bioimage(
+    raw_folder: pathlib.Path, tmp_path: pathlib.Path
+) -> None:
+    calibration_file = tmp_path / "calibration.json"
+    calibration_file.write_text(json.dumps(_calibration(_stitch_offsets())))
+    img = BioImage(raw_folder, deskew=True, calibration=calibration_file)
+
+    assert img.dims.order == "TCZYX"
+    assert img.reader.plan.nz == img.dims.Z
+    np.testing.assert_array_equal(
+        img.get_image_data("ZYX", T=0, C=1),
+        img.reader.mosaic_dask_data[0, 1].compute(),
+    )
+    assert img.physical_pixel_sizes == pytest.approx((PX_UM, PX_UM, PX_UM))
+
+
+def test_stitching_without_calibration_uses_nominal_offsets(
+    raw_folder: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    offsets = _stitch_offsets()
+    reader = Reader(raw_folder, deskew=True)
+    # The synthetic slabs are far thinner than their file-name depths imply
+    reader._files["slab_um"] = reader._files["M"] * offsets[0] * PX_UM
+
+    assert list(reader.plan.offsets) == offsets
+    assert "No calibration" in caplog.text
+    np.testing.assert_array_equal(
+        reader.mosaic_dask_data[0, 0].compute(),
+        Reader(raw_folder, deskew=True, calibration={"offsets": offsets})
+        .mosaic_dask_data[0, 0]
+        .compute(),
+    )
+
+
+def test_mosaic_tile_positions(raw_folder: pathlib.Path) -> None:
+    reader = Reader(raw_folder)
+
+    assert reader.get_mosaic_tile_positions() == [(0, 0)] * len(SLAB_UMS)
+    assert reader.get_mosaic_tile_position(1) == (0, 0)
+    with pytest.raises(IndexError):
+        reader.get_mosaic_tile_position(len(SLAB_UMS))
+
+
+def test_stitching_requires_deskew(raw_folder: pathlib.Path) -> None:
+    with pytest.raises(NotImplementedError):
+        Reader(
+            raw_folder, deskew=False, calibration=_calibration(_stitch_offsets())
+        ).plan
+    with pytest.raises(ValueError, match="offsets"):
+        Reader(raw_folder, deskew=True, calibration=_calibration([1]))
+    with pytest.raises(ValueError):
+        Reader(raw_folder, rounding="floor")
+    # Raw mode plus reconstruct_mosaic falls back to the unstitched tiles in bioio
+    assert BioImage(raw_folder, deskew=False).dims.order == "MTCZYX"
