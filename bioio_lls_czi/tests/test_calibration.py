@@ -26,3 +26,15 @@ def test_offset_rules() -> None:
     assert "median of 3 estimates" in why[0]
     assert "median of all 3" in why[1]
     assert C.decide_offsets(bad, [237.5, 237.5])[0] == [238, 238]
+
+
+def test_shading_rules() -> None:
+    agree = [dict(ratio=0.99, frac=0.06)] * 3
+    assert C.decide_shading(agree)[0] == 0.99
+    assert C.decide_shading([dict(ratio=0.99, frac=0.01)] * 3)[0] == 1.0
+    disagree = [
+        dict(ratio=0.90, frac=0.06),
+        dict(ratio=1.0, frac=0.06),
+        dict(ratio=1.1, frac=0.06),
+    ]
+    assert C.decide_shading(disagree)[0] == 1.0
