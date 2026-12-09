@@ -1,8 +1,12 @@
 import itertools
+import json
 import logging
 import os
 import re
-from typing import Any, Dict, List, Optional, Tuple
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple, Union, cast
 
 import dask.array as da
 import numpy as np
@@ -18,6 +22,8 @@ from dask import delayed
 from fsspec.spec import AbstractFileSystem
 
 from . import deskew as deskew_module
+from . import metadata as metadata_module
+from . import stitch as stitch_module
 
 ###############################################################################
 
@@ -66,6 +72,50 @@ def _read_slab_channel(
     if deskew is None:
         return raw
     return deskew_module.deskew(raw, **deskew)
+
+
+def _stitch_block(
+    paths: List[str],
+    channel: int,
+    deskew: Dict[str, Any],
+    plan: stitch_module.Plan,
+    shading_ratio: float,
+    rounding: str,
+) -> np.ndarray:
+    """
+    Stitch one timepoint-channel from its raw slab files.
+
+    Parameters
+    ----------
+    paths: List[str]
+        The timepoint's slab CZIs, in slab order.
+    channel: int
+        The channel to stitch.
+    deskew: Dict[str, Any]
+        Keyword arguments for ``deskew.deskew``.
+    plan: stitch.Plan
+        Where each slab sits on the stitched Z axis, and the crop.
+    shading_ratio: float
+        The channel's brightness ratio between consecutive slabs.
+    rounding: str
+        How blended values become uint16, "trunc" or "rint".
+
+    Returns
+    -------
+    data: np.ndarray
+        The stitched (Z, Y, X) timepoint-channel.
+    """
+    with ThreadPoolExecutor(len(paths)) as pool:
+        raws: List[Any] = [
+            pool.submit(_read_slab_channel, path, channel, None) for path in paths
+        ]
+
+        def load_slab(k: int) -> np.ndarray:
+            raw = raws[k].result()
+            raws[k] = None
+            return deskew_module.deskew(raw, columns=(plan.x0, plan.x1), **deskew)
+
+        return stitch_module.stitch(load_slab, plan, shading_ratio, rounding)
 
 
 def _discover(fs: AbstractFileSystem, path: str) -> pd.DataFrame:
@@ -137,6 +187,19 @@ class Reader(BaseReader):
     angle: float
         Light-sheet angle to the coverslip in degrees; not in the CZI metadata.
         Default: 30
+    calibration: Optional[Union[types.PathLike, Dict[str, Any]]]
+        Slab offsets and per-channel brightness ratios, as ``calibrate()`` writes
+        them (a calibration.json path or the record itself). Used to stitch the
+        slabs (``BioImage(..., reconstruct_mosaic=True)``, which needs
+        ``deskew=True``); without it they are stitched, with a warning, at the
+        nominal offsets from the file names, which can be a few planes off at each
+        seam. Default: None
+    shading: bool
+        Flatten each slab's axial brightness ramp with the calibration's ratios
+        when stitching. Default: True
+    rounding: str
+        How blended values become uint16 when stitching: "trunc" reproduces the
+        delivered 3500008842 files, "rint" is unbiased. Default: "trunc"
     fs_kwargs: Dict[str, Any]
         Any specific keyword arguments to pass to the fsspec-created filesystem.
         Default: {}
@@ -145,6 +208,8 @@ class Reader(BaseReader):
 
     _xarray_dask_data: Optional["xr.DataArray"] = None
     _xarray_data: Optional["xr.DataArray"] = None
+    _mosaic_xarray_dask_data: Optional["xr.DataArray"] = None
+    _mosaic_xarray_data: Optional["xr.DataArray"] = None
     _dims: Optional[Dimensions] = None
     _metadata: Optional[Any] = None
     _scenes: Optional[Tuple[str, ...]] = None
@@ -170,8 +235,15 @@ class Reader(BaseReader):
         deskew: bool = True,
         deskew_rows: str = "zen",
         angle: float = deskew_module.ANGLE,
+        calibration: Optional[Union[types.PathLike, Dict[str, Any]]] = None,
+        shading: bool = True,
+        rounding: str = "trunc",
         fs_kwargs: Dict[str, Any] = {},
     ):
+        if rounding not in stitch_module.ROUNDINGS:
+            raise ValueError(
+                f"rounding must be one of {stitch_module.ROUNDINGS}, got {rounding!r}"
+            )
         if deskew_rows not in deskew_module.ROWS:
             raise ValueError(
                 f"deskew_rows must be one of {tuple(deskew_module.ROWS)}, "
@@ -199,6 +271,7 @@ class Reader(BaseReader):
         first_slab = CziReader(self._files["path"].iloc[0])
         slab_dims = first_slab.dims
         raw_shape = (slab_dims.Z, slab_dims.Y, slab_dims.X)
+        self._raw_shape = raw_shape
         raw_px_sizes = first_slab.physical_pixel_sizes
         self._n_channels = slab_dims.C if "C" in slab_dims.order else 1
         self._dtype = first_slab.dtype
@@ -230,6 +303,21 @@ class Reader(BaseReader):
             self._slab_shape = raw_shape
             self._px_sizes = raw_px_sizes
 
+        self._calibration: Optional[stitch_module.Calibration] = None
+        if calibration is not None:
+            if isinstance(calibration, (str, Path)):
+                with open(calibration) as f:
+                    calibration = json.load(f)
+            self._calibration = stitch_module.Calibration.from_dict(calibration)
+            n_slabs = int(self._files["M"].max()) + 1
+            if len(self._calibration.offsets) != n_slabs - 1:
+                raise ValueError(
+                    f"calibration has {len(self._calibration.offsets)} offsets for "
+                    f"{n_slabs} slabs per timepoint; expected {n_slabs - 1}"
+                )
+        self._shading = shading
+        self._rounding = rounding
+        self._plan: Optional[stitch_module.Plan] = None
         self._deskew_rows = deskew_rows
 
     @property
@@ -333,6 +421,114 @@ class Reader(BaseReader):
     def _read_immediate(self) -> xr.DataArray:
         """The raw or deskewed image loaded into memory."""
         delayed_array = self._read_delayed()
+        return delayed_array.copy(data=delayed_array.data.compute())
+
+    @property
+    def plan(self) -> stitch_module.Plan:
+        """
+        Where each deskewed slab sits on the stitched Z axis and the crop, from the
+        slab geometry and the calibration offsets (no pixel reads). Without a
+        calibration the offsets are the nominal ones from the file-name depths.
+        """
+        if self._deskew is None:
+            raise NotImplementedError(
+                "Stitching raw (skewed) slabs is analysis-only; pass deskew=True"
+            )
+        if self._plan is None:
+            if self._calibration is None:
+                ums = self._files.loc[self._files["T"] == 0, "slab_um"].tolist()
+                offsets: Tuple[int, ...] = tuple(
+                    round((b - a) / self._deskew["px"]) for a, b in zip(ums, ums[1:])
+                )
+                log.warning(
+                    "No calibration: stitching at the nominal slab offsets %s from "
+                    "the file names, which can be a few planes off at each seam. "
+                    "Measure them with bioio_lls_czi.calibrate()",
+                    list(offsets),
+                )
+            else:
+                offsets = self._calibration.offsets
+            geometry = stitch_module.probe(
+                self._raw_shape,
+                self._deskew["px"],
+                self._deskew["dz"],
+                self._deskew["angle"],
+                self._deskew["rows"],
+            )
+            self._plan = stitch_module.build_plan(
+                [geometry] * (int(self._files["M"].max()) + 1),
+                offsets,
+                width=self.dims.X,
+                height=self.dims.Y,
+                camera_offset=metadata_module.parse_camera_offset(
+                    cast(ET.Element, self._metadata)
+                ),
+            )
+        return self._plan
+
+    def get_mosaic_tile_position(
+        self, mosaic_tile_index: int, **kwargs: int
+    ) -> Tuple[int, int]:
+        """
+        The (Y, X) of a slab, always (0, 0): slabs are offset only in depth, which
+        ``plan.z0`` gives in stitched planes.
+        """
+        if not 0 <= mosaic_tile_index < self.dims.M:
+            raise IndexError(
+                f"No mosaic tile {mosaic_tile_index}; there are {self.dims.M} slabs"
+            )
+        return (0, 0)
+
+    def get_mosaic_tile_positions(self, **kwargs: int) -> List[Tuple[int, int]]:
+        """The (Y, X) of every slab, all (0, 0); see ``get_mosaic_tile_position``."""
+        return [(0, 0)] * self.dims.M
+
+    def _shading_ratio(self, channel: int) -> float:
+        """The calibration's brightness ratio for ``channel``; 1.0 for no correction."""
+        if not self._shading or self._calibration is None:
+            return 1.0
+        return self._calibration.shading.get(channel, 1.0)
+
+    def _get_stitched_dask_mosaic(self) -> xr.DataArray:
+        """The stitched image as a lazy ``xr.DataArray``."""
+        plan = self.plan
+        assert self._deskew is not None
+        n_t, n_c = self.dims.T, self.dims.C
+        shape = (plan.nz, plan.ny, plan.x1 - plan.x0)
+        # One chunk per timepoint-channel: one shard's worth for the converter,
+        # computed from that timepoint's slab files alone
+        data = da.stack(
+            [
+                da.stack(
+                    [
+                        da.from_delayed(
+                            delayed(_stitch_block)(
+                                [self._slab_path(t, m) for m in range(len(plan.slabs))],
+                                c,
+                                self._deskew,
+                                plan,
+                                self._shading_ratio(c),
+                                self._rounding,
+                            ),
+                            shape=shape,
+                            dtype=self._dtype,
+                        )
+                        for c in range(n_c)
+                    ]
+                )
+                for t in range(n_t)
+            ]
+        )
+        return xr.DataArray(
+            data,
+            dims=[d for d in DIMS if d != DimensionNames.MosaicTile],
+            coords=self._coords(shape),
+            attrs={constants.METADATA_UNPROCESSED: self._metadata},
+        )
+
+    def _get_stitched_mosaic(self) -> xr.DataArray:
+        """The stitched image loaded into memory."""
+        delayed_array = self._get_stitched_dask_mosaic()
         return delayed_array.copy(data=delayed_array.data.compute())
 
     def _read_indexed(self, given_dims: str, dim_specs: list) -> np.ndarray:
