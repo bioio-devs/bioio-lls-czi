@@ -1,11 +1,21 @@
+import json
+import logging
+import time
+from functools import partial
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+from bioio_base import types
+from bioio_czi import Reader as CziReader
 from scipy import ndimage as ndi
 
-from . import stitch
+from . import deskew as deskew_module
+from . import metadata, stitch
+from .reader import Reader
 
 ###############################################################################
+
+log = logging.getLogger(__name__)
 
 # Offset: correlation peak above its surroundings
 MIN_CONTRAST = 0.03
@@ -310,3 +320,163 @@ def decide_shading(ratios: List[Dict[str, Any]]) -> Tuple[float, str]:
         f"median of {len(good)} junction ratios "
         f"({min(good):.3f}-{max(good):.3f}, robust spread {spread:.3f})"
     )
+
+
+def _planes_reader(
+    paths: Sequence[str], channel: int, deskew: Dict[str, Any]
+) -> Callable[[int, Sequence[int]], np.ndarray]:
+    """
+    Read the deskewed planes of one timepoint's slabs for one channel.
+
+    Parameters
+    ----------
+    paths: Sequence[str]
+        The timepoint's slab CZIs, in slab order. Each is read once.
+    channel: int
+        The channel to read.
+    deskew: Dict[str, Any]
+        Keyword arguments for ``deskew.deskew``.
+
+    Returns
+    -------
+    planes: Callable[[int, Sequence[int]], np.ndarray]
+        Returns the deskewed planes ``zs`` of slab ``k`` as a (len(zs), Y, X) stack.
+    """
+    raw: Dict[int, np.ndarray] = {}
+
+    def planes(k: int, zs: Sequence[int]) -> np.ndarray:
+        if k not in raw:
+            raw[k] = CziReader(paths[k]).get_image_dask_data("ZYX", C=channel).compute()
+        return deskew_module.deskew(raw[k], planes=zs, **deskew)[
+            np.asarray(zs, dtype=int)
+        ]
+
+    return planes
+
+
+def calibrate(
+    image: types.PathLike,
+    samples: int = 6,
+    deskew_rows: str = "zen",
+    angle: float = deskew_module.ANGLE,
+    output: Optional[types.PathLike] = None,
+    fs_kwargs: Dict[str, Any] = {},
+) -> Dict[str, Any]:
+    """
+    Measure the slab offsets and per-channel shading of an acquisition.
+
+    Parameters
+    ----------
+    image: types.PathLike
+        Path to the folder holding the raw slab CZIs.
+    samples: int
+        Timepoints, spread over the run, to measure on. Default: 6
+    deskew_rows: str
+        The reader's ``deskew_rows``; use the same when stitching. Default: "zen"
+    angle: float
+        The reader's ``angle``; use the same when stitching. Default: 30
+    output: Optional[types.PathLike]
+        If given, the record is also written there as JSON. Default: None
+    fs_kwargs: Dict[str, Any]
+        Any specific keyword arguments to pass to the fsspec-created filesystem.
+        Default: {}
+
+    Returns
+    -------
+    record: Dict[str, Any]
+        The calibration record. Pass it, or the file, to
+        ``Reader(..., calibration=...)`` to stitch.
+    """
+    t0 = time.time()
+    reader = Reader(
+        image,
+        deskew=True,
+        deskew_rows=deskew_rows,
+        angle=angle,
+        fs_kwargs=fs_kwargs,
+    )
+    assert reader._deskew is not None
+    files = reader._files  # the file index; reader.files would read every header
+    channels = list(range(reader.dims.C))
+    tps = sorted(files["timepoint"].unique().tolist())
+    chosen = tps
+    if len(tps) > samples:
+        # spread evenly over the run, first and last included
+        spread = np.round(np.linspace(0, len(tps) - 1, samples)).astype(int)
+        chosen = [tps[i] for i in np.unique(spread)]
+    px = reader.physical_pixel_sizes.X
+    ums = files.loc[files["T"] == 0, "slab_um"].tolist()
+    nominal = [(ums[k + 1] - ums[k]) / px for k in range(len(ums) - 1)]
+
+    def slab_paths(tp: int) -> List[str]:
+        return files.loc[files["timepoint"] == tp].sort_values("M")["path"].tolist()
+
+    est: List[Dict[str, Any]] = []
+    for tp in chosen:
+        for ch in channels:
+            planes = _planes_reader(slab_paths(tp), ch, reader._deskew)
+            for j in range(len(ums) - 1):
+                e = estimate_offset(
+                    partial(planes, j),
+                    partial(planes, j + 1),
+                    reader.dims.Z,
+                    nominal[j],
+                )
+                est.append(dict(tp=tp, junction=j, ch=ch, **e))
+                log.info("tp%s junction %d ch%d: %s", tp, j, ch, e)
+    offsets, off_why = decide_offsets(est, nominal)
+    for w in off_why:
+        log.info("offset %s", w)
+
+    # shading at those offsets, measured the way the stitcher blends
+    geom = stitch.probe(
+        reader._raw_shape, px, reader._deskew["dz"], angle, reader._deskew["rows"]
+    )
+    plan = stitch.build_plan(
+        [geom] * len(ums),
+        offsets,
+        width=reader.dims.X,
+        height=reader.dims.Y,
+        camera_offset=metadata.parse_camera_offset(
+            reader._metadata  # type: ignore[arg-type]
+        ),
+    )
+    per: Dict[int, List[Dict[str, Any]]] = {ch: [] for ch in channels}
+    for tp in chosen:
+        for ch in channels:
+            planes = _planes_reader(slab_paths(tp), ch, reader._deskew)
+            per[ch] += [dict(tp=tp, **jj) for jj in measure_shading(planes, plan)]
+    shading, sh_why = {}, {}
+    for ch in channels:
+        shading[ch], sh_why[ch] = decide_shading(per[ch])
+        log.info("shading channel %d: %s (%s)", ch, shading[ch], sh_why[ch])
+
+    record = dict(
+        version=1,
+        made=time.strftime("%Y-%m-%dT%H:%M:%S"),
+        seconds=round(time.time() - t0, 1),
+        source=str(image),
+        deskew_rows=deskew_rows,
+        angle=angle,
+        sample_timepoints=chosen,
+        channels=channels,
+        voxel_um=px,
+        nominal_offsets=[round(n, 2) for n in nominal],
+        offsets=offsets,
+        offsets_reason=off_why,
+        shading={str(c): shading[c] for c in channels},
+        shading_reason={str(c): sh_why[c] for c in channels},
+        rules=dict(
+            min_contrast=MIN_CONTRAST,
+            min_estimates=MIN_ESTIMATES,
+            min_signal=MIN_SIGNAL,
+            min_junctions=MIN_JUNCTIONS,
+            max_spread=MAX_SPREAD,
+        ),
+        offset_estimates=est,
+        shading_estimates={str(c): per[c] for c in channels},
+    )
+    if output is not None:
+        with open(output, "w") as f:
+            json.dump(record, f, indent=1)
+    return record

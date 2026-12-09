@@ -10,7 +10,8 @@ except PackageNotFoundError:
 __author__ = "bioio-devs"
 __email__ = "brian.whitney@alleninstitute.org"
 
+from .calibration import calibrate
 from .reader import Reader
 from .reader_metadata import ReaderMetadata
 
-__all__ = ["Reader", "ReaderMetadata"]
+__all__ = ["Reader", "ReaderMetadata", "calibrate"]
