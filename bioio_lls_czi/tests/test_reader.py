@@ -3,10 +3,12 @@ import pathlib
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Tuple
 
+import fsspec
 import numpy as np
 import pytest
 from bioio import BioImage
 from bioio_base import exceptions
+from bioio_base import reader as base_reader
 from bioio_czi import Reader as CziReader
 
 from bioio_lls_czi import Reader
@@ -133,6 +135,73 @@ def test_unsupported_inputs(raw_folder: pathlib.Path, tmp_path: pathlib.Path) ->
         Reader(raw_folder / "notes.txt")
     with pytest.raises(FileNotFoundError):
         Reader(tmp_path / "missing")
+
+
+def test_s3_https_url_is_read_as_s3(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = {}
+
+    def fake_pathlike_to_fs(image: Any, **kwargs: Any) -> Any:
+        seen["image"] = image
+        seen["fs_kwargs"] = kwargs["fs_kwargs"]
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(lls_reader.io_utils, "pathlike_to_fs", fake_pathlike_to_fs)
+
+    with pytest.raises(RuntimeError, match="stop"):
+        Reader("https://s3.us-west-2.amazonaws.com/some-bucket/some/key")
+
+    assert seen["image"] == "s3://some-bucket/some/key"
+    assert seen["fs_kwargs"] == {"anon": True}
+
+
+def test_s3_https_folder_reads_slabs_over_https(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fs = fsspec.filesystem("memory")
+    for slab, um in enumerate(SLAB_UMS):
+        fs.touch(f"/lls/sample_TP100{slab}_{um:.3f}um.czi")
+    monkeypatch.setattr(
+        lls_reader.io_utils, "pathlike_to_fs", lambda *args, **kwargs: (fs, "/lls")
+    )
+
+    def stop(path: str) -> None:
+        raise RuntimeError(path)
+
+    monkeypatch.setattr(lls_reader, "CziReader", stop)
+
+    with pytest.raises(RuntimeError) as first_slab:
+        Reader("https://s3.us-west-2.amazonaws.com/some-bucket/lls/")
+
+    assert str(first_slab.value) == (
+        "https://s3.us-west-2.amazonaws.com/some-bucket/lls/sample_TP1000_0.000um.czi"
+    )
+
+
+def test_is_supported_image_reads_s3_https_url_as_s3(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen = {}
+
+    def fake_pathlike_to_fs(image: Any, **kwargs: Any) -> Any:
+        seen["image"] = image
+        seen["fs_kwargs"] = kwargs["fs_kwargs"]
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(base_reader, "pathlike_to_fs", fake_pathlike_to_fs)
+
+    with pytest.raises(RuntimeError, match="stop"):
+        Reader.is_supported_image("https://s3.us-west-2.amazonaws.com/b/some/key")
+
+    assert seen["image"] == "s3://b/some/key"
+    assert seen["fs_kwargs"] == {"anon": True}
+
+
+@pytest.mark.parametrize("url", ["https://example.com/some/folder", "http://host/x"])
+def test_non_s3_http_url_is_unsupported(url: str) -> None:
+    with pytest.raises(exceptions.UnsupportedFileFormatError):
+        Reader(url)
+    with pytest.raises(exceptions.UnsupportedFileFormatError):
+        Reader.is_supported_image(url)
 
 
 def test_bioimage_detects_folder(raw_folder: pathlib.Path) -> None:
