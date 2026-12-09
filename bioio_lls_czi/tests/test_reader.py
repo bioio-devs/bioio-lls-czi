@@ -3,6 +3,7 @@ from typing import Dict, Tuple
 
 import numpy as np
 import pytest
+from bioio import BioImage
 from bioio_base import exceptions
 from bioio_czi import Reader as CziReader
 from fsspec.implementations.local import LocalFileSystem
@@ -117,3 +118,17 @@ def test_unsupported_inputs(raw_folder: pathlib.Path, tmp_path: pathlib.Path) ->
         Reader(raw_folder / "notes.txt")
     with pytest.raises(FileNotFoundError):
         Reader(tmp_path / "missing")
+
+
+def test_bioimage_detects_folder(raw_folder: pathlib.Path) -> None:
+    img = BioImage(raw_folder)
+
+    assert isinstance(img.reader, Reader)
+    # No stitching in raw mode, so BioImage falls back to the unstitched tiles in
+    # its own standard order
+    assert img.dims.order == "MTCZYX"
+    assert img.dims.shape == (len(SLAB_UMS), len(TIMEPOINTS), N_CHANNELS) + SLAB_SHAPE
+    np.testing.assert_array_equal(
+        img.get_image_dask_data("ZYX", T=0, C=1, M=0).compute(),
+        img.reader.get_image_data("ZYX", T=0, C=1, M=0),
+    )
