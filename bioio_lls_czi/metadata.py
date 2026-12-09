@@ -8,10 +8,14 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Type
 from xml.etree import ElementTree as ET
 
+import numpy as np
 from fsspec.spec import AbstractFileSystem
+from ome_types import OME
 from ome_types import model as ome
 
 ###############################################################################
+
+NAMESPACE = "https://github.com/bioio-devs/bioio-lls-czi/lls"
 
 # Camera baseline in ADU, used when the header has no ConversionFactorOffset
 DEFAULT_CAMERA_OFFSET = 100.0
@@ -20,6 +24,8 @@ DEFAULT_CAMERA_OFFSET = 100.0
 Source = Tuple[
     ome.Instrument, Optional[ome.ObjectiveSettings], List[ome.Channel], Dict[str, Any]
 ]
+# What build_ome takes per Image: id, name, T C Z Y X shape, planes
+ImageParts = Tuple[str, str, Tuple[int, int, int, int, int], List[ome.Plane]]
 
 # id, allocated size, used size
 _SEGMENT = struct.Struct("<16sqq")
@@ -406,3 +412,146 @@ def _color(zen: Optional[str]) -> Optional[ome.Color]:
         return ome.Color(f"#{v}") if len(v) == 6 else None
     except ValueError:
         return None
+
+
+def build_ome(
+    images: Sequence[ImageParts],
+    source: Source,
+    channel_names: Sequence[str],
+    dtype: np.dtype,
+    physical_sizes_zyx: Tuple[float, float, float],
+    time_increment_s: Optional[float],
+    acquisition_date: Optional[datetime],
+    annotation: Dict[str, str],
+) -> OME:
+    """
+    Build the OME document for the image the reader returns.
+
+    Parameters
+    ----------
+    images: Sequence[ImageParts]
+        The Images to describe, each as its id, name, T C Z Y X shape and Planes.
+    source: Source
+        What ``parse_source`` read from the ZEN header.
+    channel_names: Sequence[str]
+        The name of each channel.
+    dtype: np.dtype
+        The pixel data type.
+    physical_sizes_zyx: Tuple[float, float, float]
+        Physical pixel sizes for Z, Y and X in um.
+    time_increment_s: Optional[float]
+        Seconds between timepoints.
+    acquisition_date: Optional[datetime]
+        When the acquisition started.
+    annotation: Dict[str, str]
+        Key-value pairs for the MapAnnotation.
+
+    Returns
+    -------
+    ome: OME
+        The OME document. Every Image shares the channels, instrument and
+        annotation.
+    """
+    instrument, objective_settings, parsed_channels, zen = source
+    um = ome.UnitsLength.MICROMETER
+    map_annotation = ome.MapAnnotation(
+        id="Annotation:LLS",
+        namespace=NAMESPACE,
+        value=ome.Map(ms=[ome.Map.M(k=k, value=v) for k, v in annotation.items()]),
+    )
+    pz, py, px = physical_sizes_zyx
+    ome_images = []
+    for index, (image_id, name, shape, planes) in enumerate(images):
+        t, c, z, y, x = shape
+        channels = []
+        for i, channel_name in enumerate(channel_names):
+            ch = (
+                deepcopy(parsed_channels[i])
+                if i < len(parsed_channels)
+                else ome.Channel(id="", samples_per_pixel=1)
+            )
+            ch.id, ch.name = f"Channel:{index}:{i}", channel_name
+            channels.append(ch)
+        pixels = ome.Pixels(
+            id=f"Pixels:{index}",
+            dimension_order=ome.Pixels_DimensionOrder.XYZCT,
+            type=ome.PixelType(np.dtype(dtype).name),
+            size_t=t,
+            size_c=c,
+            size_z=z,
+            size_y=y,
+            size_x=x,
+            physical_size_x=px,
+            physical_size_x_unit=um,
+            physical_size_y=py,
+            physical_size_y_unit=um,
+            physical_size_z=pz,
+            physical_size_z_unit=um,
+            significant_bits=zen["bits"],
+            channels=channels,
+            planes=planes,
+        )
+        if time_increment_s is not None:
+            pixels.time_increment = time_increment_s
+            pixels.time_increment_unit = ome.UnitsTime.SECOND
+        ome_images.append(
+            ome.Image(
+                id=image_id,
+                name=name,
+                pixels=pixels,
+                acquisition_date=acquisition_date,
+                instrument_ref=ome.InstrumentRef(id=instrument.id),
+                objective_settings=objective_settings,
+                annotation_refs=[ome.AnnotationRef(id=map_annotation.id)],
+            )
+        )
+    return OME(
+        images=ome_images,
+        instruments=[instrument],
+        structured_annotations=ome.StructuredAnnotations(
+            map_annotations=[map_annotation]
+        ),
+    )
+
+
+def plane(
+    the_z: int,
+    the_t: int,
+    delta_t_s: Optional[float],
+    header: Header,
+    exposure_ms: Optional[float],
+) -> ome.Plane:
+    """
+    Build the Plane of one slab.
+
+    Parameters
+    ----------
+    the_z: int
+        The Plane's Z index.
+    the_t: int
+        The Plane's T index.
+    delta_t_s: Optional[float]
+        The slab's start time in seconds since the origin.
+    header: Header
+        The slab's header, for its stage and focus positions.
+    exposure_ms: Optional[float]
+        Exposure time in ms.
+
+    Returns
+    -------
+    plane: ome.Plane
+        A Plane carrying the start time, stage and focus.
+    """
+    p = ome.Plane(the_z=the_z, the_c=0, the_t=the_t)
+    if delta_t_s is not None:
+        p.delta_t, p.delta_t_unit = delta_t_s, ome.UnitsTime.SECOND
+    um = ome.UnitsLength.MICROMETER
+    if header.stage_x is not None:
+        p.position_x, p.position_x_unit = header.stage_x, um
+    if header.stage_y is not None:
+        p.position_y, p.position_y_unit = header.stage_y, um
+    if header.focus is not None:
+        p.position_z, p.position_z_unit = header.focus, um
+    if exposure_ms is not None:
+        p.exposure_time, p.exposure_time_unit = exposure_ms, ome.UnitsTime.MILLISECOND
+    return p
