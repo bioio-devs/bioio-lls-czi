@@ -1,6 +1,6 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import Dict, Sequence, Tuple
+from typing import Callable, Dict, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -11,6 +11,7 @@ from . import deskew as deskew_module
 ERODE = 3  # px trimmed off each deskew coverage edge
 SCAN_BLANK = 12  # planes tested for blanks at each end of a slab
 WEDGE_PLANES = 5  # planes the coverage wedge is fitted from
+ROUNDINGS = ("trunc", "rint")
 
 ###############################################################################
 
@@ -263,3 +264,187 @@ def build_plan(
         overlaps=tuple(ov),
         camera_offset=camera_offset,
     )
+
+
+def shading_gain(r: float, offset: int, j: int) -> float:
+    """
+    Parameters
+    ----------
+    r: float
+        The brightness ratio between consecutive slabs.
+    offset: int
+        Planes over which the ratio applies.
+    j: int
+        The slab plane.
+
+    Returns
+    -------
+    gain: float
+        Multiplier removing a log-linear per-slab brightness ramp of ratio ``r``
+        over ``offset`` planes.
+    """
+    if r <= 0:
+        return 1.0
+    return float(r ** (j / float(offset)))
+
+
+def _to_uint16(values: np.ndarray, rounding: str) -> np.ndarray:
+    """Round (``rint``) or truncate (``trunc``) to uint16, clipping to its range."""
+    if rounding == "rint":
+        values = np.rint(values)
+    return np.clip(values, 0, 65535).astype(np.uint16)
+
+
+def blend_plane(
+    read: Callable[[int, int], np.ndarray],
+    items: Sequence[Tuple[int, int, float]],
+    plan: Plan,
+    r: float,
+    rounding: str = "trunc",
+) -> np.ndarray:
+    """
+    Blend one output plane from the slab planes that make it up.
+
+    Parameters
+    ----------
+    read: Callable[[int, int], np.ndarray]
+        Returns slab k's deskewed plane j (Y, X), cropped to the plan's columns.
+    items: Sequence[Tuple[int, int, float]]
+        The (slab, slab plane, feather weight) to blend.
+    plan: Plan
+        The stitch plan.
+    r: float
+        The brightness ratio between consecutive slabs.
+    rounding: str
+        How blended values become uint16, "trunc" or "rint". Default: "trunc"
+
+    Returns
+    -------
+    plane: np.ndarray
+        The shading-corrected, feather-weighted mean of the slab planes.
+    """
+    nx = plan.x1 - plan.x0
+    offset = plan.offsets[0]
+    live = [(k, j, w) for k, j, w in items if w > 0]
+    if len(live) == 1 and live[0][2] == 1.0:
+        # one slab at full weight: (1 * seg) / 1 is seg exactly in float32, so the
+        # weighted sum and the division can be skipped
+        k, j, _ = live[0]
+        out = np.zeros((plan.ny, nx), np.uint16)
+        cx0, cx1 = cover(plan.slabs[k], j)
+        lo = max(0, cx0 - plan.x0)
+        hi = min(nx, cx1 - plan.x0)
+        if hi > lo:
+            g = shading_gain(r, offset, j)
+            if g == 1.0:  # uint16 survives the float round trip unchanged: copy
+                out[:, lo:hi] = read(k, j)[:, lo:hi]
+            else:
+                seg = read(k, j)[:, lo:hi].astype(np.float32)
+                seg -= plan.camera_offset
+                seg *= g
+                seg += plan.camera_offset
+                out[:, lo:hi] = _to_uint16(seg, rounding)
+        return out
+    num = np.zeros((plan.ny, nx), np.float32)
+    den = np.zeros((plan.ny, nx), np.float32)
+    for k, j, w in live:
+        cx0, cx1 = cover(plan.slabs[k], j)
+        lo = max(0, cx0 - plan.x0)
+        hi = min(nx, cx1 - plan.x0)
+        if hi <= lo:
+            continue
+        seg = read(k, j)[:, lo:hi].astype(np.float32)
+        g = shading_gain(r, offset, j)
+        if g != 1.0:
+            seg = plan.camera_offset + (seg - plan.camera_offset) * g
+        num[:, lo:hi] += w * seg
+        den[:, lo:hi] += w
+    np.divide(num, den, out=num, where=den > 0)
+    return _to_uint16(num, rounding)
+
+
+def stitch(
+    load_slab: Callable[[int], np.ndarray],
+    plan: Plan,
+    r: float,
+    rounding: str = "trunc",
+    out: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """
+    Stitch the deskewed slabs of one timepoint-channel into one continuous Z stack.
+
+    Parameters
+    ----------
+    load_slab: Callable[[int], np.ndarray]
+        Returns deskewed slab k cropped to the plan's columns [x0, x1).
+    plan: Plan
+        Where each slab sits on the stitched Z axis, and the crop.
+    r: float
+        The brightness ratio between consecutive slabs.
+    rounding: str
+        How blended values become uint16, "trunc" or "rint". Default: "trunc"
+    out: Optional[np.ndarray]
+        Array to write the stack into. Default: a new one.
+
+    Returns
+    -------
+    stitched: np.ndarray
+        The stitched (Z, Y, X) uint16 stack.
+    """
+    # per output plane, the (slab, slab plane, feather weight) that make it up
+    contrib = []
+    for t in range(plan.nz):
+        items = []
+        for k, s in enumerate(plan.slabs):
+            j = t + plan.zmin - plan.z0[k]
+            if s.lo <= j <= s.hi:
+                w = 1.0
+                if k > 0 and plan.overlaps[k - 1] > 0:  # ramp up over the lower
+                    w = min(w, (j - s.lo + 0.5) / (plan.overlaps[k - 1] + 1.0))
+                if k < len(plan.slabs) - 1 and plan.overlaps[k] > 0:  # ramp down
+                    w = min(w, (s.hi - j + 0.5) / (plan.overlaps[k] + 1.0))
+                items.append((k, j, w))
+        contrib.append(items)
+    last: Dict[int, int] = {}
+    for t, items in enumerate(contrib):
+        for k, _j, w in items:
+            if w > 0:
+                last[k] = t
+    if out is None:
+        out = np.empty((plan.nz, plan.ny, plan.x1 - plan.x0), np.uint16)
+    vols: Dict[int, np.ndarray] = {}
+    for t in range(plan.nz):
+        for k, _j, w in contrib[t]:
+            if w > 0 and k not in vols:
+                vols[k] = load_slab(k)
+        out[t] = blend_plane(lambda k, j: vols[k][j], contrib[t], plan, r, rounding)
+        for k in [k for k in vols if last[k] <= t]:
+            del vols[k]
+    return out
+
+
+@dataclass
+class Calibration:
+    """
+    Slab offsets and per-channel shading ratios, as calibration.json holds them.
+
+    Parameters
+    ----------
+    offsets: Tuple[int, ...]
+        The z offset between consecutive slabs, in deskewed planes.
+    shading: Dict[int, float]
+        The brightness ratio between consecutive slabs of each channel.
+    """
+
+    offsets: Tuple[int, ...]
+    shading: Dict[int, float] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, data: Dict) -> "Calibration":
+        """Build a calibration from its dict (JSON) form."""
+        try:
+            offsets = tuple(int(o) for o in data["offsets"])
+        except (KeyError, TypeError, ValueError) as e:
+            raise ValueError("calibration needs an 'offsets' list of integers") from e
+        shading = {int(c): float(r) for c, r in (data.get("shading") or {}).items()}
+        return cls(offsets=offsets, shading=shading)
