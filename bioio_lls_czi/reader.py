@@ -17,6 +17,8 @@ from bioio_czi import Reader as CziReader
 from dask import delayed
 from fsspec.spec import AbstractFileSystem
 
+from . import deskew as deskew_module
+
 ###############################################################################
 
 log = logging.getLogger(__name__)
@@ -39,9 +41,11 @@ DIMS = (
 ###############################################################################
 
 
-def _read_slab_channel(path: str, channel: int) -> np.ndarray:
+def _read_slab_channel(
+    path: str, channel: int, deskew: Optional[Dict[str, Any]]
+) -> np.ndarray:
     """
-    Read one channel of a raw slab file.
+    Read one channel of a raw slab file, optionally deskewed.
 
     Parameters
     ----------
@@ -49,6 +53,9 @@ def _read_slab_channel(path: str, channel: int) -> np.ndarray:
         Path to the slab CZI.
     channel: int
         The channel to read.
+    deskew: Optional[Dict[str, Any]]
+        Keyword arguments for ``deskew.deskew``. If None, the raw (skewed) stack
+        is returned.
 
     Returns
     -------
@@ -56,7 +63,9 @@ def _read_slab_channel(path: str, channel: int) -> np.ndarray:
         The (Z, Y, X) slab-channel.
     """
     raw = CziReader(path).get_image_dask_data("ZYX", C=channel).compute()
-    return raw
+    if deskew is None:
+        return raw
+    return deskew_module.deskew(raw, **deskew)
 
 
 def _discover(fs: AbstractFileSystem, path: str) -> pd.DataFrame:
@@ -118,6 +127,16 @@ class Reader(BaseReader):
     ----------
     image: types.PathLike
         Path to the folder holding the raw slab CZIs.
+    deskew: bool
+        Deskew each slab onto ZEN's isotropic grid. False gives the pixels exactly
+        as recorded (skewed, Z = scan step). Default: True
+    deskew_rows: str
+        Raw rows blended into each deskewed plane: "zen" reads every other raw row
+        as ZEN does; "all" uses every row with a 0.25/0.5/0.25 filter, which only
+        averages noise down. Default: "zen"
+    angle: float
+        Light-sheet angle to the coverslip in degrees; not in the CZI metadata.
+        Default: 30
     fs_kwargs: Dict[str, Any]
         Any specific keyword arguments to pass to the fsspec-created filesystem.
         Default: {}
@@ -148,8 +167,17 @@ class Reader(BaseReader):
     def __init__(
         self,
         image: types.PathLike,
+        deskew: bool = True,
+        deskew_rows: str = "zen",
+        angle: float = deskew_module.ANGLE,
         fs_kwargs: Dict[str, Any] = {},
     ):
+        if deskew_rows not in deskew_module.ROWS:
+            raise ValueError(
+                f"deskew_rows must be one of {tuple(deskew_module.ROWS)}, "
+                f"got {deskew_rows!r}"
+            )
+
         self._fs, self._path = io_utils.pathlike_to_fs(
             image, enforce_exists=True, fs_kwargs=fs_kwargs
         )
@@ -177,8 +205,32 @@ class Reader(BaseReader):
         self._channel_names = first_slab.channel_names
         self._metadata = first_slab.metadata
 
-        self._slab_shape = raw_shape
-        self._px_sizes = raw_px_sizes
+        self._deskew: Optional[Dict[str, Any]] = None
+        if deskew:
+            if not raw_px_sizes.X or not raw_px_sizes.Z:
+                raise exceptions.UnsupportedFileFormatError(
+                    self.__class__.__name__,
+                    self._path,
+                    msg_extra="Deskew needs the pixel size and scan step, which the "
+                    "slab metadata does not give",
+                )
+            self._deskew = dict(
+                px=raw_px_sizes.X,
+                dz=raw_px_sizes.Z,
+                angle=angle,
+                rows=deskew_module.ROWS[deskew_rows],
+            )
+            self._slab_shape = deskew_module.deskewed_shape(
+                raw_shape, raw_px_sizes.X, raw_px_sizes.Z, angle
+            )
+            self._px_sizes = types.PhysicalPixelSizes(
+                raw_px_sizes.X, raw_px_sizes.X, raw_px_sizes.X
+            )
+        else:
+            self._slab_shape = raw_shape
+            self._px_sizes = raw_px_sizes
+
+        self._deskew_rows = deskew_rows
 
     @property
     def scenes(self) -> Tuple[str, ...]:
@@ -257,7 +309,7 @@ class Reader(BaseReader):
                             [
                                 da.from_delayed(
                                     delayed(_read_slab_channel)(
-                                        self._slab_path(t, m), c
+                                        self._slab_path(t, m), c, self._deskew
                                     ),
                                     shape=self._slab_shape,
                                     dtype=self._dtype,
@@ -315,6 +367,6 @@ class Reader(BaseReader):
         for combo in itertools.product(*enumerated):
             out_pos = tuple(p for p, _ in combo if p is not None)
             t, c, m = (i for _, i in combo)
-            slab = _read_slab_channel(self._slab_path(t, m), c)
+            slab = _read_slab_channel(self._slab_path(t, m), c, self._deskew)
             out[out_pos] = slab[plane_specs]
         return out
