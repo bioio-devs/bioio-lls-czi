@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Dict, Tuple
+from typing import Dict, Sequence, Tuple
 
 import numpy as np
 
@@ -43,6 +43,47 @@ class SlabGeometry:
     cx0: float
     cx1: float
     cslope: float
+
+
+@dataclass(frozen=True)
+class Plan:
+    """
+    Where each deskewed slab sits on the stitched Z axis, and the crop.
+
+    Parameters
+    ----------
+    slabs: Tuple[SlabGeometry, ...]
+        The geometry of each slab.
+    offsets: Tuple[int, ...]
+        The z offset between consecutive slabs, one fewer than slabs.
+    z0: Tuple[int, ...]
+        Absolute z of each slab's plane 0.
+    zmin: int
+        Absolute z of the first stitched plane.
+    nz: int
+        Number of stitched planes.
+    x0: int
+        First column kept.
+    x1: int
+        Column after the last one kept.
+    ny: int
+        Rows per plane.
+    overlaps: Tuple[int, ...]
+        Planes shared by consecutive slabs, one fewer than slabs.
+    camera_offset: float
+        The camera baseline in ADU; shading is multiplicative above it.
+    """
+
+    slabs: Tuple[SlabGeometry, ...]
+    offsets: Tuple[int, ...]
+    z0: Tuple[int, ...]
+    zmin: int
+    nz: int
+    x0: int
+    x1: int
+    ny: int
+    overlaps: Tuple[int, ...]
+    camera_offset: float
 
 
 @lru_cache(maxsize=4)
@@ -148,3 +189,77 @@ def cover(slab: SlabGeometry, j: int) -> Tuple[int, int]:
     x0 = int(np.ceil(slab.cx0 + slab.cslope * j - tol)) + ERODE
     x1 = int(np.floor(slab.cx1 + slab.cslope * j + tol)) - ERODE
     return max(0, x0), max(0, x1)
+
+
+def build_plan(
+    slabs: Sequence[SlabGeometry],
+    offsets: Sequence[int],
+    width: int,
+    height: int,
+    camera_offset: float,
+) -> Plan:
+    """
+    Place the slabs on one Z axis and crop to the columns covered at every z.
+
+    Parameters
+    ----------
+    slabs: Sequence[SlabGeometry]
+        The geometry of each slab, in order.
+    offsets: Sequence[int]
+        The z offset between consecutive slabs.
+    width: int
+        Deskewed X size of a slab.
+    height: int
+        Rows per plane.
+    camera_offset: float
+        The camera baseline in ADU.
+
+    Returns
+    -------
+    plan: Plan
+        Where each slab sits and the crop.
+    """
+    z0 = [0]
+    for o in offsets:
+        z0.append(z0[-1] + o)
+    zmin = min(z0[k] + s.lo for k, s in enumerate(slabs))
+    zmax = max(z0[k] + s.hi for k, s in enumerate(slabs))
+    ov = [
+        (z0[k] + slabs[k].hi) - (z0[k + 1] + slabs[k + 1].lo) + 1
+        for k in range(len(slabs) - 1)
+    ]
+    # a negative overlap means the microscope never imaged that depth, and
+    # compositing would quietly emit blank planes that look like data
+    gaps = [(k, -n) for k, n in enumerate(ov) if n < 0]
+    if gaps:
+        raise RuntimeError(
+            "slabs do not meet at "
+            + ", ".join(f"junction {k} ({n} planes missing)" for k, n in gaps)
+            + f" with offsets {list(offsets)}; the acquisition has no data for "
+            "those depths"
+        )
+
+    lefts, rights = [], []
+    for t in range(zmin, zmax + 1):
+        left, right = [], []
+        for k, s in enumerate(slabs):
+            j = t - z0[k]
+            if s.lo <= j <= s.hi:
+                a, b = cover(s, j)
+                left.append(a)
+                right.append(b)
+        if left:
+            lefts.append(min(left))
+            rights.append(max(right))
+    return Plan(
+        slabs=tuple(slabs),
+        offsets=tuple(int(o) for o in offsets),
+        z0=tuple(z0),
+        zmin=zmin,
+        nz=zmax - zmin + 1,
+        x0=int(max(lefts)),
+        x1=int(min(rights)),
+        ny=height,
+        overlaps=tuple(ov),
+        camera_offset=camera_offset,
+    )
