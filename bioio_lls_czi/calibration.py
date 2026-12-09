@@ -3,12 +3,20 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 from scipy import ndimage as ndi
 
+from . import stitch
+
 ###############################################################################
 
 # Offset: correlation peak above its surroundings
 MIN_CONTRAST = 0.03
 # Offset: estimates needed per junction, and in total
 MIN_ESTIMATES = 3
+# Shading: fraction of the overlap above background
+MIN_SIGNAL = 0.03
+# Shading: junction ratios needed per channel
+MIN_JUNCTIONS = 3
+# Shading: robust spread (1.4826 x MAD) of those ratios
+MAX_SPREAD = 0.03
 # Offset: plane pairs compared per candidate step
 PLANE_PAIRS = 8
 # Offset: planes searched below the nominal step
@@ -23,6 +31,14 @@ MIN_COLUMNS = 200
 MAX_SHIFT = 12
 # Offset: planes either side of the peak that set its surroundings
 PEAK_HALFWIDTH = 5
+# Shading: ADU a pixel must be above the camera baseline to count as signal
+SIGNAL_ABOVE_OFFSET = 30.0
+# Shading: fewest signal pixels in a junction's overlap
+MIN_SIGNAL_PIXELS = 5000
+# Shading: the correction is clipped to 1 +- this
+MAX_CORRECTION = 0.05
+# Scale of the median absolute deviation that matches a Gaussian's sigma
+MAD_TO_SIGMA = 1.4826
 # Fraction of a plane's rows that must have data for a column to count as valid
 COLUMN_COVERAGE = 0.5
 
@@ -168,6 +184,53 @@ def estimate_offset(
     )
 
 
+def measure_shading(
+    planes: Callable[[int, Sequence[int]], np.ndarray],
+    plan: stitch.Plan,
+) -> List[Dict[str, Any]]:
+    """
+    Measure the brightness ratio between consecutive slabs over their shared planes.
+
+    Parameters
+    ----------
+    planes: Callable[[int, Sequence[int]], np.ndarray]
+        Returns deskewed planes ``zs`` of slab k.
+    plan: stitch.Plan
+        Where each slab sits on the stitched Z axis.
+
+    Returns
+    -------
+    info: List[Dict[str, Any]]
+        Per junction, the ratio r such that slab k+1 reads r x slab k, and the
+        fraction ``frac`` of the overlap with signal; ``ratio`` is None without
+        enough signal.
+    """
+    info: List[Dict[str, Any]] = []
+    for k in range(len(plan.slabs) - 1):
+        n = plan.overlaps[k]
+        if n <= 0:
+            continue
+        A, B = plan.slabs[k], plan.slabs[k + 1]
+        ja = np.arange(A.hi - n + 1, A.hi + 1)
+        jb = ja - plan.offsets[k]
+        keep = (jb >= B.lo) & (jb <= B.hi)
+        ja, jb = ja[keep], jb[keep]
+        a, b = (
+            ndi.uniform_filter(planes(i, zs).astype(np.float32), (1, 5, 5))[
+                :, :, plan.x0 : plan.x1
+            ]
+            - plan.camera_offset
+            for i, zs in ((k, ja), (k + 1, jb))
+        )
+        m = 0.5 * (a + b) > SIGNAL_ABOVE_OFFSET
+        if m.sum() < MIN_SIGNAL_PIXELS:
+            info.append(dict(junction=k, ratio=None, frac=None))
+            continue
+        r = float(b[m].sum() / a[m].sum())
+        info.append(dict(junction=k, ratio=round(r, 5), frac=round(float(m.mean()), 4)))
+    return info
+
+
 def decide_offsets(
     est: List[Dict[str, Any]], nominal: Sequence[float]
 ) -> Tuple[List[int], List[str]]:
@@ -210,3 +273,40 @@ def decide_offsets(
                 f"nominal step {nom:.1f} from the slab depths"
             )
     return offsets, why
+
+
+def decide_shading(ratios: List[Dict[str, Any]]) -> Tuple[float, str]:
+    """
+    Decide a channel's brightness ratio from its junction ratios.
+
+    Parameters
+    ----------
+    ratios: List[Dict[str, Any]]
+        The ``measure_shading`` results of the channel, each with ``ratio``
+        and ``frac``.
+
+    Returns
+    -------
+    decision: Tuple[float, str]
+        The ratio and the reason for it.
+    """
+    good = [r["ratio"] for r in ratios if r["ratio"] and (r["frac"] or 0) >= MIN_SIGNAL]
+    if len(good) < MIN_JUNCTIONS:
+        fr = [r["frac"] for r in ratios if r["frac"] is not None]
+        return 1.0, (
+            f"no correction: {len(good)} junctions with signal in >= "
+            f"{MIN_SIGNAL:.0%} of the overlap (need {MIN_JUNCTIONS}); signal "
+            f"fraction {min(fr, default=0):.3f}-{max(fr, default=0):.3f}"
+        )
+    med = float(np.median(good))
+    spread = float(MAD_TO_SIGMA * np.median(np.abs(np.array(good) - med)))
+    if spread > MAX_SPREAD:
+        return 1.0, (
+            f"no correction: {len(good)} junction ratios disagree "
+            f"(robust spread {spread:.3f} > {MAX_SPREAD})"
+        )
+    r = float(np.clip(med, 1 - MAX_CORRECTION, 1 + MAX_CORRECTION))
+    return round(r, 4), (
+        f"median of {len(good)} junction ratios "
+        f"({min(good):.3f}-{max(good):.3f}, robust spread {spread:.3f})"
+    )
