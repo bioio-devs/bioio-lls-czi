@@ -1,5 +1,6 @@
 import json
 import pathlib
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Tuple
 
 import numpy as np
@@ -7,7 +8,6 @@ import pytest
 from bioio import BioImage
 from bioio_base import exceptions
 from bioio_czi import Reader as CziReader
-from fsspec.implementations.local import LocalFileSystem
 
 from bioio_lls_czi import Reader
 from bioio_lls_czi import deskew as deskew_module
@@ -41,12 +41,24 @@ def test_dims_and_metadata(raw_folder: pathlib.Path) -> None:
     assert list(reader.xarray_dask_data.coords["C"].values) == list(CHANNEL_NAMES)
 
 
-def test_discover_skips_incomplete_timepoints(
+def test_files_table_skips_incomplete_timepoints(
     raw_folder: pathlib.Path, slab_paths: Dict[Tuple[int, int], pathlib.Path]
 ) -> None:
-    files = lls_reader._discover(LocalFileSystem(), str(raw_folder))
+    files = Reader(raw_folder).files
 
-    assert list(files.columns) == ["T", "M", "timepoint", "slab_um", "path"]
+    assert list(files.columns) == [
+        "T",
+        "M",
+        "timepoint",
+        "slab_um",
+        "path",
+        "acquisition_time",
+        "stage_x",
+        "stage_y",
+        "stage_z",
+    ]
+    # pylibCZIrw writes no acquisition time or hardware setting
+    assert files["acquisition_time"].isna().all()
     assert len(files) == len(slab_paths)
     assert files["timepoint"].tolist() == [tp for tp in TIMEPOINTS for _ in SLAB_UMS]
     assert files["slab_um"].tolist() == list(SLAB_UMS) * len(TIMEPOINTS)
@@ -266,3 +278,16 @@ def test_stitching_requires_deskew(raw_folder: pathlib.Path) -> None:
         Reader(raw_folder, rounding="floor")
     # Raw mode plus reconstruct_mosaic falls back to the unstitched tiles in bioio
     assert BioImage(raw_folder, deskew=False).dims.order == "MTCZYX"
+
+
+def test_timepoint_intervals_divide_by_index_gap(
+    raw_folder: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    times = {100: t0, 101: t0 + timedelta(seconds=10), 103: t0 + timedelta(seconds=30)}
+    monkeypatch.setattr(Reader, "_times", property(lambda self: times))
+    reader = Reader(raw_folder)
+
+    assert reader._intervals == [10.0, 10.0]
+    assert reader.time_interval == timedelta(seconds=10)
+    assert reader.total_time_duration == timedelta(seconds=30)

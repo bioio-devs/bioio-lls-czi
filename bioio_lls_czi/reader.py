@@ -5,6 +5,7 @@ import os
 import re
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union, cast
 
@@ -319,6 +320,8 @@ class Reader(BaseReader):
         self._rounding = rounding
         self._plan: Optional[stitch_module.Plan] = None
         self._deskew_rows = deskew_rows
+        self._headers: Optional[Dict[str, metadata_module.Header]] = None
+        self._file_xml: Dict[str, ET.Element] = {}
 
     @property
     def scenes(self) -> Tuple[str, ...]:
@@ -331,6 +334,94 @@ class Reader(BaseReader):
         if self._scenes is None:
             self._scenes = ("Image:0",)
         return self._scenes
+
+    @property
+    def files(self) -> pd.DataFrame:
+        """
+        Returns
+        -------
+        files: pd.DataFrame
+            One row per raw slab file with ``T`` and ``M`` array indices,
+            ``timepoint`` and ``slab_um`` from the file name, ``path``, and from the
+            file's header ``acquisition_time`` (UTC) and the stage and focus-drive
+            positions ``stage_x``, ``stage_y``, ``stage_z`` in um.
+        """
+        headers = self._read_headers()
+        files = self._files.copy()
+        for column, attr in (
+            ("acquisition_time", "time"),
+            ("stage_x", "stage_x"),
+            ("stage_y", "stage_y"),
+            ("stage_z", "focus"),
+        ):
+            files[column] = [getattr(headers[p], attr) for p in files["path"]]
+        return files
+
+    def _read_headers(self) -> Dict[str, metadata_module.Header]:
+        """The header of every slab file by path, read once and cached."""
+        if self._headers is None:
+            self._headers = metadata_module.read_headers(
+                self._fs, self._files["path"].tolist()
+            )
+        return self._headers
+
+    def file_metadata(self, T: int, M: int) -> ET.Element:
+        """
+        Parameters
+        ----------
+        T: int
+            The timepoint index.
+        M: int
+            The slab (mosaic tile) index.
+
+        Returns
+        -------
+        xml: ET.Element
+            The full native XML of that slab file, read on demand.
+        """
+        path = self._slab_path(T, M)
+        if path not in self._file_xml:
+            self._file_xml[path] = ET.fromstring(
+                metadata_module.read_czi_xml(self._fs, path)
+            )
+        return self._file_xml[path]
+
+    @property
+    def _times(self) -> Dict[int, datetime]:
+        """Start time of each timepoint's first slab, where the file has a clock."""
+        headers = self._read_headers()
+        first = self._files[self._files["M"] == 0]
+        times = {
+            int(tp): headers[p].time for tp, p in zip(first["timepoint"], first["path"])
+        }
+        return {tp: t for tp, t in times.items() if t is not None}
+
+    @property
+    def _intervals(self) -> List[float]:
+        """
+        Seconds between consecutive timepoints that have a clock, divided by their
+        index gap so a skipped timepoint does not report a double-length interval.
+        """
+        times = self._times
+        order = sorted(times)
+        return [
+            (times[b] - times[a]).total_seconds() / (b - a)
+            for a, b in zip(order, order[1:])
+        ]
+
+    @property
+    def time_interval(self) -> Optional[timedelta]:
+        """Mean measured interval between consecutive timepoints."""
+        intervals = self._intervals
+        return timedelta(seconds=float(np.mean(intervals))) if intervals else None
+
+    @property
+    def total_time_duration(self) -> Optional[timedelta]:
+        """From the first timepoint's first slab to the last timepoint's first slab."""
+        times = self._times
+        if len(times) < 2:
+            return None
+        return times[max(times)] - times[min(times)]
 
     def _slab_path(self, t: int, m: int) -> str:
         """Path of the slab file at timepoint ``t``, slab ``m``."""
