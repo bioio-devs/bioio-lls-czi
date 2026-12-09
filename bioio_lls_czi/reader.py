@@ -1,7 +1,8 @@
+import itertools
 import logging
 import os
 import re
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import dask.array as da
 import numpy as np
@@ -281,3 +282,39 @@ class Reader(BaseReader):
         """The raw or deskewed image loaded into memory."""
         delayed_array = self._read_delayed()
         return delayed_array.copy(data=delayed_array.data.compute())
+
+    def _read_indexed(self, given_dims: str, dim_specs: list) -> np.ndarray:
+        """
+        Return the native-order array with ``dim_specs`` applied, reading only the
+        slab-channels the T, C and M selections touch.
+        """
+        specs = dict(zip(given_dims, dim_specs))
+
+        # Resolve T, C and M to [(output position | None, index), ...] each
+        enumerated: List[List[Tuple[Optional[int], int]]] = []
+        kept_lengths: List[int] = []
+        for dim in DIMS[:3]:
+            spec, size = specs[dim], getattr(self.dims, dim)
+            if isinstance(spec, slice):
+                idxs = list(range(*spec.indices(size)))
+            elif isinstance(spec, list):
+                idxs = [i % size for i in spec]
+            else:
+                enumerated.append([(None, int(spec) % size)])
+                continue
+            enumerated.append(list(enumerate(idxs)))
+            kept_lengths.append(len(idxs))
+
+        plane_specs = tuple(specs[dim] for dim in DIMS[3:])
+        # Shaped from the specs, so a dim that selects nothing (T=slice(0, 0))
+        # needs no slab read
+        spatial_shape = np.broadcast_to(np.empty((), self._dtype), self._slab_shape)[
+            plane_specs
+        ].shape
+        out = np.empty(tuple(kept_lengths) + spatial_shape, dtype=self._dtype)
+        for combo in itertools.product(*enumerated):
+            out_pos = tuple(p for p, _ in combo if p is not None)
+            t, c, m = (i for _, i in combo)
+            slab = _read_slab_channel(self._slab_path(t, m), c)
+            out[out_pos] = slab[plane_specs]
+        return out

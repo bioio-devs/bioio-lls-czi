@@ -64,6 +64,52 @@ def test_pixels_match_bioio_czi(
             np.testing.assert_array_equal(reader.dask_data[t, c, m].compute(), expected)
 
 
+def test_indexed_read_selections(
+    raw_folder: pathlib.Path, slab_paths: Dict[Tuple[int, int], pathlib.Path]
+) -> None:
+    reader = Reader(raw_folder)
+    full = reader.dask_data.compute()
+
+    np.testing.assert_array_equal(
+        reader.get_image_data("MZYX", T=1, C=0, Z=slice(1, 3), X=[0, 5]),
+        full[1, 0, :, 1:3][..., [0, 5]],
+    )
+    np.testing.assert_array_equal(
+        reader.get_image_data("TCMZYX", T=[1, 0], M=(0, 2)),
+        full[[1, 0]][:, :, [0, 2]],
+    )
+    assert (
+        reader.get_image_data("TZYX", T=slice(0, 0), C=1, M=1).shape
+        == (0,) + SLAB_SHAPE
+    )
+
+
+def test_construction_and_indexed_read_touch_only_needed_slabs(
+    raw_folder: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reads = []
+    real_read = lls_reader._read_slab_channel
+
+    def counting_read(path: str, channel: int) -> np.ndarray:
+        reads.append((pathlib.Path(path).name, channel))
+        return real_read(path, channel)
+
+    monkeypatch.setattr(lls_reader, "_read_slab_channel", counting_read)
+
+    reader = Reader(raw_folder)
+    reader.dims, reader.shape, reader.physical_pixel_sizes
+    reader.xarray_dask_data
+    assert reads == []
+
+    reader.get_image_data("ZYX", T=1, C=1, M=2)
+    assert len(reads) == 1
+
+    reads.clear()
+    reader.get_image_dask_data("MZYX", T=0, C=0).compute()
+    assert len(reads) == len(SLAB_UMS)
+    assert {c for _, c in reads} == {0}
+
+
 def test_unsupported_inputs(raw_folder: pathlib.Path, tmp_path: pathlib.Path) -> None:
     with pytest.raises(exceptions.UnsupportedFileFormatError):
         Reader(tmp_path)
