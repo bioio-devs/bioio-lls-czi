@@ -8,8 +8,10 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union, cast
+from urllib.parse import urlparse
 
 import dask.array as da
+import fsspec
 import numpy as np
 import pandas as pd
 import xarray as xr
@@ -169,6 +171,20 @@ def _discover(fs: AbstractFileSystem, path: str) -> pd.DataFrame:
     return files
 
 
+def _to_listable_url(
+    image: Any, fs_kwargs: Dict[str, Any]
+) -> Tuple[Any, Dict[str, Any]]:
+    image, fs_kwargs = io_utils.s3_https_to_s3(image, fs_kwargs)
+    if isinstance(image, str) and urlparse(image).scheme in ("http", "https"):
+        raise exceptions.UnsupportedFileFormatError(
+            "Reader",
+            image,
+            msg_extra="A directory can't be listed over HTTP(S). Use an S3 URL.",
+        )
+
+    return image, fs_kwargs
+
+
 class Reader(BaseReader):
     """
     Read a folder of raw Zeiss Lattice Lightsheet 7 (LLS7) slab CZIs as one image.
@@ -221,6 +237,16 @@ class Reader(BaseReader):
     _fs: "AbstractFileSystem"
     _path: str
 
+    @classmethod
+    def is_supported_image(
+        cls,
+        image: types.ImageLike,
+        fs_kwargs: Dict[str, Any] = {},
+        **kwargs: Any,
+    ) -> bool:
+        image, fs_kwargs = _to_listable_url(image, fs_kwargs)
+        return super().is_supported_image(image, fs_kwargs, **kwargs)
+
     @staticmethod
     def _is_supported_image(fs: AbstractFileSystem, path: str, **kwargs: Any) -> bool:
         """Whether ``path`` is a folder holding at least one raw slab CZI."""
@@ -254,6 +280,8 @@ class Reader(BaseReader):
                 f"got {deskew_rows!r}"
             )
 
+        https_folder = image
+        image, fs_kwargs = _to_listable_url(image, fs_kwargs)
         self._fs, self._path = io_utils.pathlike_to_fs(
             image, enforce_exists=True, fs_kwargs=fs_kwargs
         )
@@ -270,6 +298,15 @@ class Reader(BaseReader):
             raise exceptions.UnsupportedFileFormatError(
                 self.__class__.__name__, self._path
             )
+
+        # The folder is listed over s3://, but bioio-czi reads slabs only from
+        # local paths and HTTP(S) URLs
+        if image != https_folder:
+            self._files["path"] = [
+                f"{https_folder.rstrip('/')}/{os.path.basename(p)}"
+                for p in self._files["path"]
+            ]
+            self._fs = fsspec.filesystem("https")
 
         # Geometry from the first timepoint's slabs (headers only, no pixels)
         first_slab = CziReader(self._files["path"].iloc[0])
